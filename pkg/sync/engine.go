@@ -74,8 +74,8 @@ func (e *Engine) StartWatcher(
 		case <-ticker.C:
 			item, err := e.board.Read(ctx, clipboard.FormatText)
 			if err != nil {
-				// Clipboard errors such as an empty clipboard are not
-				// fatal to the watcher. The next tick can try again.
+				// A temporary clipboard error should not terminate the
+				// synchronization daemon. The next tick will retry.
 				if ctx.Err() != nil {
 					return nil
 				}
@@ -89,6 +89,7 @@ func (e *Engine) StartWatcher(
 				continue
 			}
 
+			// Do not hold e.mu while invoking user/network code.
 			onLocalChange(item)
 		}
 	}
@@ -97,8 +98,8 @@ func (e *Engine) StartWatcher(
 // shouldProcess atomically checks whether a clipboard hash is new.
 //
 // The hash is recorded before the caller invokes its callback. This is
-// important because the callback may synchronously transmit the item,
-// and another goroutine may concurrently receive a remote clipboard item.
+// important because the callback may transmit the item while another
+// goroutine concurrently receives a remote clipboard item.
 func (e *Engine) shouldProcess(hash [32]byte) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -116,12 +117,31 @@ func (e *Engine) shouldProcess(hash [32]byte) bool {
 // OnRemoteItem receives a clipboard item from a remote network peer
 // and applies it to the local clipboard without triggering a sync loop.
 //
-// The incoming hash is recorded BEFORE writing to the local clipboard.
-// This prevents the clipboard watcher from treating the remote write
-// as a new local change.
+// The deduplication state is updated BEFORE the clipboard write so that
+// the watcher cannot echo a successfully received remote clipboard item.
 //
-// If the clipboard write fails, the previous deduplication state is
-// restored so that a failed remote write does not poison lastHash.
+// The mutex remains held during the clipboard write. This makes the
+// state transition atomic:
+//
+//	 previous state
+//	      |
+//	      v
+//	 save previous state
+//	      |
+//	      v
+//	 set remote hash
+//	      |
+//	      v
+//	 write clipboard
+//	     / \
+//	    /   \
+//	 error  success
+//	   |       |
+//	   v       v
+//	restore   keep
+//
+// Holding the lock during Write also prevents a concurrent watcher from
+// changing lastHash between the write and a possible rollback.
 func (e *Engine) OnRemoteItem(
 	ctx context.Context,
 	item clipboard.Item,
@@ -132,31 +152,24 @@ func (e *Engine) OnRemoteItem(
 
 	hash := sha256.Sum256(item.Data)
 
-	// Save the previous state before temporarily recording the remote hash.
 	e.mu.Lock()
+	defer e.mu.Unlock()
 
 	previousHash := e.lastHash
 	previousHasLastHash := e.hasLastHash
 
 	// Record the remote hash before writing to the clipboard.
 	//
-	// This ordering is required for echo prevention.
+	// This is what prevents the local watcher from echoing the remote
+	// clipboard item back to the peer.
 	e.lastHash = hash
 	e.hasLastHash = true
 
-	e.mu.Unlock()
-
 	if err := e.board.Write(ctx, item); err != nil {
-		// Restore the previous deduplication state.
-		//
-		// This must happen under the same mutex used by shouldProcess
-		// and OnRemoteItem so that lastHash remains race-free.
-		e.mu.Lock()
-
+		// The OS clipboard was not successfully updated, so the remote
+		// hash must not remain in the deduplication state.
 		e.lastHash = previousHash
 		e.hasLastHash = previousHasLastHash
-
-		e.mu.Unlock()
 
 		return err
 	}

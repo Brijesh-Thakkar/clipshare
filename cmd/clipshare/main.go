@@ -91,6 +91,8 @@ func main() {
 	// Start the TCP server.
 	go func() {
 		err := server.Serve(ctx, func(item clipboard.Item) {
+			log.Printf("Received clipboard item (%d bytes)", len(item.Data))
+
 			if err := engine.OnRemoteItem(ctx, item); err != nil {
 				log.Printf("failed to apply remote clipboard item: %v", err)
 			}
@@ -108,6 +110,8 @@ func main() {
 				return
 			}
 
+			start := time.Now()
+
 			if err := transport.Send(ctx, *peerAddr, item); err != nil {
 				// A peer may temporarily be unavailable. Log the failure
 				// instead of terminating the clipboard watcher.
@@ -118,6 +122,12 @@ func main() {
 						err,
 					)
 				}
+			} else {
+				log.Printf(
+					"Sent clipboard item (%d bytes) in %v",
+					len(item.Data),
+					time.Since(start),
+				)
 			}
 		})
 

@@ -3,6 +3,7 @@ package clipboard
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
 	"testing"
 	"time"
@@ -11,14 +12,23 @@ import (
 func TestX11ClipboardRoundTrip(t *testing.T) {
 	// This is an environment-dependent integration test.
 	//
-	// If xclip is not installed, skip the test instead of
-	// treating the missing system dependency as an application bug.
+	// A real X11/XWayland display is required for xclip to work.
+	// Skip the test when no display is available, such as in a
+	// headless local environment.
+	if os.Getenv("DISPLAY") == "" {
+		t.Skip(
+			"skipping X11 clipboard test: DISPLAY environment variable not set",
+		)
+	}
+
+	// If xclip is not installed, skip the test instead of treating
+	// the missing system dependency as an application bug.
 	if _, err := exec.LookPath("xclip"); err != nil {
 		t.Skip("xclip is not installed")
 	}
 
-	// Create a timeout so the test cannot hang forever
-	// if the X11/XWayland clipboard is unavailable.
+	// Create a timeout so the test cannot hang forever if the
+	// X11/XWayland clipboard is unavailable.
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
 		2*time.Second,
@@ -56,8 +66,8 @@ func TestX11ClipboardRoundTrip(t *testing.T) {
 		)
 	}
 
-	// Compare the raw bytes returned by the clipboard
-	// against the exact bytes that we originally wrote.
+	// Compare the raw bytes returned by the clipboard against
+	// the exact bytes that we originally wrote.
 	if !bytes.Equal(got.Data, expected) {
 		t.Fatalf(
 			"clipboard round-trip mismatch: got %q, want %q",
@@ -66,5 +76,8 @@ func TestX11ClipboardRoundTrip(t *testing.T) {
 		)
 	}
 
-	t.Logf("clipboard round-trip successful: %q", got.Data)
+	t.Logf(
+		"clipboard round-trip successful: %q",
+		got.Data,
+	)
 }

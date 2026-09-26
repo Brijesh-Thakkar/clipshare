@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
+	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
 	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/transport"
@@ -38,6 +39,12 @@ func main() {
 		"UDP address to listen on for peer discovery",
 	)
 
+	password := flag.String(
+		"password",
+		"",
+		"pre-shared password for encrypting clipboard data over the network",
+	)
+
 	pollInterval := flag.Duration(
 		"interval",
 		500*time.Millisecond,
@@ -48,6 +55,10 @@ func main() {
 
 	if *listenAddr == "" {
 		log.Fatal("-listen flag is required")
+	}
+
+	if *password == "" {
+		log.Fatal("-password flag is required for secure sync")
 	}
 
 	if *pollInterval <= 0 {
@@ -135,7 +146,31 @@ func main() {
 	go func() {
 		err := server.Serve(ctx, func(item clipboard.Item) {
 			log.Printf(
-				"Received clipboard item (%d bytes)",
+				"Received encrypted clipboard item (%d bytes)",
+				len(item.Data),
+			)
+
+			// Decrypt and authenticate the received payload before
+			// passing it to the clipboard synchronization engine.
+			decryptedData, err := clipcrypto.Decrypt(
+				item.Data,
+				*password,
+			)
+			if err != nil {
+				// Authentication failure means the sender does not
+				// have the correct pre-shared password, or the payload
+				// was modified/corrupted.
+				log.Printf(
+					"rejected unauthenticated payload: %v",
+					err,
+				)
+				return
+			}
+
+			item.Data = decryptedData
+
+			log.Printf(
+				"Decrypted clipboard item (%d bytes)",
 				len(item.Data),
 			)
 
@@ -159,8 +194,25 @@ func main() {
 				return
 			}
 
+			// Encrypt the clipboard payload exactly once before the
+			// fan-out begins. Every peer receives the same authenticated
+			// ciphertext.
+			encryptedData, err := clipcrypto.Encrypt(
+				item.Data,
+				*password,
+			)
+			if err != nil {
+				log.Printf(
+					"failed to encrypt clipboard item: %v",
+					err,
+				)
+				return
+			}
+
+			item.Data = encryptedData
+
 			log.Printf(
-				"Sending clipboard item (%d bytes) to %d peer(s)",
+				"Sending encrypted clipboard item (%d bytes) to %d peer(s)",
 				len(item.Data),
 				len(peers),
 			)
@@ -197,7 +249,7 @@ func main() {
 					}
 
 					log.Printf(
-						"Sent clipboard item (%d bytes) to %s in %v",
+						"Sent encrypted clipboard item (%d bytes) to %s in %v",
 						len(item.Data),
 						peer.Addr,
 						time.Since(start),

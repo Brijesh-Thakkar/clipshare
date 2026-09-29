@@ -1,0 +1,134 @@
+# ClipShare Engineering Decisions Log
+
+Append-only. Each entry: Context / Options / Decision / Why / Consequences.
+Bugs noticed but intentionally not fixed live in "Deferred findings" at the bottom.
+
+---
+
+## 2026-09-30 — M0 baseline inventory (what the code does TODAY)
+
+**Context:** The README and the design brief describe features that differ
+from the code. Before hardening anything, this records reality, from reading
+every file in `cmd/` and `pkg/`.
+
+**Baseline results (this machine: Linux, Go 1.26.0, DISPLAY=:0 present):**
+`go build`, `go vet`, `go test`, `go test -race` all pass. Coverage measured
+with `go test -count=1 -cover` (measurement, not a target):
+
+| package | coverage |
+|---|---|
+| pkg/clipboard | 47.5% (real-xclip tests skip when no DISPLAY/xclip) |
+| pkg/config | 93.2% |
+| pkg/crypto | 83.3% |
+| pkg/discovery | 84.1% |
+| pkg/protocol | 85.0% |
+| pkg/sync | 83.3% (was 88.1% in a cached run; timing-dependent tests, see Deferred) |
+| pkg/transport | 73.1% |
+| cmd/clipshare | 0% (no tests) |
+
+**Package inventory (actual behavior):**
+
+- `cmd/clipshare/main.go` — parses its OWN flags with the stdlib `flag`
+  package. It does **not** import `pkg/config` at all. Real flags:
+  `-listen` (REQUIRED, no default), `-bcast` (default `255.255.255.255:9999`),
+  `-bcast-listen` (`:9999`), `-password` (REQUIRED), `-interval` (500ms).
+  There is no `-config`, `-log-level`, or `-max-payload-size` flag. Uses the
+  std `log` package (no levels). Node ID = 8 random bytes hex, regenerated on
+  every start. One goroutine per TCP server, one for the watcher.
+- `pkg/config` — a complete, well-tested cascading loader (defaults → YAML →
+  flags). **Dead code**: nothing calls it. Its defaults (`:9090`, 250ms→500ms,
+  max payload 1 MiB) disagree with main.go and README.
+- `pkg/crypto` — AES-256-GCM with random 12-byte nonce, `nonce||ct||tag`.
+  **Key = SHA-256(password). No Argon2id, no salt, no iteration cost.**
+  The key is re-derived on every Encrypt and every Decrypt call. AAD is nil.
+  `golang.org/x/crypto` is not a dependency. Wrong password and corrupted
+  data both return `ErrInvalidPassword`.
+- `pkg/protocol` — (not mentioned in the brief) frame format
+  `[u32 len][u8 format][data]`. Only format 0x01 (text). Hardcoded 10 MiB cap,
+  checked BEFORE allocation (good). No magic, no version, no flags.
+- `pkg/transport` — one TCP connection per clipboard item, one frame per
+  connection, 5s read deadline (server) / dial + write deadline (client).
+  Accept loop spawns an unbounded goroutine per connection: **no
+  concurrent-connection cap, no per-peer rate limit.** The handler (which runs
+  decrypt + an xclip subprocess) runs synchronously in the connection goroutine.
+- `pkg/discovery` — UDP broadcast JSON beacon `{id, addr}` every 3s; peers
+  expire after 10s. Beacons are **unauthenticated**, the peer map is
+  **unbounded** (64 KiB read buffer, any spoofed ID adds an entry), and any
+  sender can overwrite an existing peer's entry by reusing its ID.
+- `pkg/sync` — polls `Read` every interval, SHA-256s the whole payload every
+  tick, suppresses duplicates and remote echoes. Text only. Read errors are
+  silently swallowed.
+- `pkg/clipboard` — `xclip -selection clipboard -o/-i`. Text only. Spawns one
+  process per poll (4/sec at 250ms).
+- `test/e2e` — multi-node tests on loopback.
+- CI is `.github/workflows/go.yml` (README says `ci.yml`).
+
+**README vs reality — gaps found:**
+
+1. "Argon2id" — false; it is plain SHA-256 (CRITICAL, M1 item 2).
+2. "Zero-Trust" — inaccurate for a shared-secret model (M1 item 10).
+3. `-config`, `-log-level`, `-max-payload-size` flags — do not exist.
+4. Defaults `:9090` / `:9091` / 250ms — real defaults are none / `:9999` / 500ms.
+5. `./bin/clipshare -password X` alone — does not start; `-listen` is required.
+6. YAML keys in README (`listen`, `bcast`, `interval`) don't match `pkg/config`
+   (`listen_addr`, `bcast_addr`, `poll_interval`), and config isn't wired anyway.
+7. "Wayland" in the architecture diagram — only X11/XWayland via xclip.
+8. `pkg/protocol` and `LICENSE` — README links a LICENSE file that doesn't exist.
+
+**Decision:** Fix the things that were outright broken now (below); record the
+README gaps and fix them in M1 (security wording) and M5 (accuracy pass).
+Wiring `pkg/config` into main is deferred until M1 item 1 settles the secret
+interface, since both touch main's flag handling.
+
+**Consequences:** README must not be trusted until M5.
+
+---
+
+## 2026-09-30 — M0 fix: tracked binary and .gitignore
+
+**Context:** A 4 MB ELF `clipshare` binary was tracked in git; `.gitignore`
+contained `go.mod` instead of the binary.
+**Options:** (a) rewrite history to purge the binary; (b) untrack going forward.
+**Decision:** (b). **Why:** rules forbid rewriting published history; the
+binary is old and harmless to remove from HEAD. **Consequences:** the blob
+stays in history (repo size); if that matters, the owner can decide on a
+`git filter-repo` themselves.
+
+## 2026-09-30 — M0 fix: beacon advertised an undialable address (CRITICAL for real use)
+
+**Context:** Beacons carry `Addr = -listen` verbatim. With `-listen :9090`
+peers stored `:9090` and dialed it → they dial themselves. Cross-machine sync
+could not work; loopback e2e tests passed because they use `127.0.0.1:port`.
+**Options considered:** (a) advertise a detected LAN IP (interface guessing is
+fragile with docker0, VPNs, multiple NICs); (b) receiver uses the UDP packet's
+source IP + advertised port; (c) require users to pass a full IP to `-listen`.
+**Decision:** (b). **Why:** the source IP is by construction an address that
+reached us; zero configuration; also stops a beacon from naming an arbitrary
+third-party host. **Consequences:** a node behind NAT/multi-homed with an
+asymmetric route may be reachable on a different IP than its beacon source
+(rare on a LAN). The port is still attacker-chosen — addressed in M1 item 6.
+
+## 2026-09-30 — M0 fix: CI toolchain pin
+
+CI pinned Go 1.24 while go.mod says 1.25.0. Now `go-version-file: go.mod`,
+plus a gofmt check (files had drifted unformatted). Deferred to M5: coverage
+upload, arm64 matrix, replacing the darwin build (the clipboard backend is
+X11-only, so a darwin binary compiles but cannot work).
+
+---
+
+## Deferred findings
+
+- **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a
+  captured frame allows offline password guessing at GPU speed. No AAD.
+  No replay protection (a captured frame can be replayed forever). Discovery
+  is unauthenticated and the peer map is unbounded. Unbounded goroutines per
+  inbound connection. All tracked in M1.
+- `pkg/config` is unused by `cmd/clipshare` (see inventory).
+- `pkg/sync` coverage varies between runs (88.1% vs 83.3%), implying
+  timing-dependent tests that could flake in CI. Not investigated yet.
+- `pkg/sync.StartWatcher` swallows all clipboard read errors silently, which
+  makes a broken xclip invisible to the user.
+- `sendBeacon` re-resolves the broadcast address every 3s and ignores errors;
+  a broken `-bcast` value fails silently.
+- README references a nonexistent LICENSE file.

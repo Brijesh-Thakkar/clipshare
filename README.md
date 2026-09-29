@@ -1,6 +1,5 @@
 # ClipShare
 
-[![CI](https://github.com/Brijesh-Thakkar/clipshare/actions/workflows/ci.yml/badge.svg)](https://github.com/Brijesh-Thakkar/clipshare/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/Go-1.24-00ADD8?style=flat&logo=go)](https://golang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
@@ -169,6 +168,3 @@ clipshare/
 ## License
 
 Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for more information.
-
-```
-```

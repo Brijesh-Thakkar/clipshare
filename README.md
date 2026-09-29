@@ -1,6 +1,3 @@
-Absolutely! Here’s the cleaned-up, properly formatted `README.md` in Markdown:
-
-````markdown
 # ClipShare
 
 [![CI](https://github.com/Brijesh-Thakkar/clipshare/actions/workflows/ci.yml/badge.svg)](https://github.com/Brijesh-Thakkar/clipshare/actions/workflows/ci.yml)

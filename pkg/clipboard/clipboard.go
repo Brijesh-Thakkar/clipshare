@@ -11,6 +11,7 @@ var (
 	ErrUnsupported = errors.New("unsupported clipboard format")
 	ErrEmpty       = errors.New("clipboard is empty")
 )
+
 // above will be used by callers to handle errors in better way
 
 // Format represents the MIME type of the clipboard content.

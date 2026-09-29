@@ -385,6 +385,7 @@ func TestRegistryDiscoveryBetweenTwoInstances(t *testing.T) {
 		)
 	}
 }
+
 // TestRegisterBeaconFromUsesPacketSourceIP guards against the bug where the
 // advertised address (e.g. ":9090" from `-listen :9090`) was stored verbatim
 // and later dialed, making every node dial itself instead of the peer.

@@ -12,7 +12,7 @@ import (
 
 const (
 	BeaconInterval = 3 * time.Second
-	PeerTTL         = 10 * time.Second
+	PeerTTL        = 10 * time.Second
 
 	sweepInterval = time.Second
 )

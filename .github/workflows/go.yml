@@ -1,4 +1,4 @@
-name: Go
+name: CI
 
 on:
   push:
@@ -7,25 +7,49 @@ on:
     branches: ["main"]
 
 jobs:
-  build:
+  build-and-test:
+    name: Build & Test
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
+      - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: "1.24"
+          cache: true
 
-      - name: Install dependencies
+      - name: Install System Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y xclip xvfb
 
-      - name: Build
+      - name: Run Go Vet
+        run: go vet ./...
+
+      - name: Verify Code Compilation
         run: go build -v ./...
 
-      - name: Test & Race
+      - name: Run Unit & E2E Integration Tests
         run: xvfb-run -a go test -v -race ./...
+
+  cross-compile:
+    name: Cross-Platform Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Build Linux (amd64)
+        run: GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/clipshare
+
+      - name: Build macOS (arm64)
+        run: GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/clipshare

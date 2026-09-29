@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -188,7 +189,7 @@ func (r *Registry) listenLoop(ctx context.Context) {
 
 		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 
-		n, _, err := conn.ReadFromUDP(buffer)
+		n, src, err := conn.ReadFromUDP(buffer)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -207,8 +208,34 @@ func (r *Registry) listenLoop(ctx context.Context) {
 			continue
 		}
 
-		r.registerBeacon(beacon)
+		r.registerBeaconFrom(beacon, src)
 	}
+}
+
+// registerBeaconFrom registers a beacon received from src.
+//
+// The advertised host is deliberately discarded: a node that listens on
+// ":9090" advertises ":9090", which is meaningless (and dials itself) on
+// the receiving machine. Only the port is taken from the beacon; the host
+// is the UDP packet's source IP, which is where the peer is reachable.
+func (r *Registry) registerBeaconFrom(beacon Beacon, src *net.UDPAddr) {
+	if src == nil {
+		return
+	}
+
+	_, portStr, err := net.SplitHostPort(beacon.Addr)
+	if err != nil {
+		return
+	}
+
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return
+	}
+
+	beacon.Addr = net.JoinHostPort(src.IP.String(), strconv.FormatUint(port, 10))
+
+	r.registerBeacon(beacon)
 }
 
 func (r *Registry) registerBeacon(beacon Beacon) {

@@ -385,3 +385,42 @@ func TestRegistryDiscoveryBetweenTwoInstances(t *testing.T) {
 		)
 	}
 }
+// TestRegisterBeaconFromUsesPacketSourceIP guards against the bug where the
+// advertised address (e.g. ":9090" from `-listen :9090`) was stored verbatim
+// and later dialed, making every node dial itself instead of the peer.
+func TestRegisterBeaconFromUsesPacketSourceIP(t *testing.T) {
+	tests := []struct {
+		name       string
+		advertised string
+		want       string
+		wantOK     bool
+	}{
+		{"wildcard host", ":9090", "192.168.1.50:9090", true},
+		{"unspecified ipv4", "0.0.0.0:9090", "192.168.1.50:9090", true},
+		{"spoofed third-party host is ignored", "8.8.8.8:9090", "192.168.1.50:9090", true},
+		{"port zero rejected", ":0", "", false},
+		{"non-numeric port rejected", ":http", "", false},
+		{"missing port rejected", "192.168.1.50", "", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewRegistry("self", ":9090", ":0", "127.0.0.1:1")
+			r.registerBeaconFrom(
+				Beacon{ID: "peer", Addr: tt.advertised},
+				&net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 40000},
+			)
+
+			peers := r.Peers()
+			if !tt.wantOK {
+				if len(peers) != 0 {
+					t.Fatalf("expected beacon to be rejected, got %+v", peers)
+				}
+				return
+			}
+			if len(peers) != 1 || peers[0].Addr != tt.want {
+				t.Fatalf("got %+v, want addr %q", peers, tt.want)
+			}
+		})
+	}
+}

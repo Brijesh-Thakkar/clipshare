@@ -345,6 +345,30 @@ for an availability attack the LAN can already mount by saturating the link.
 
 ---
 
+## 2026-09-30 — M1.8 Log audit
+
+**Method:** read every `log.*` / `fmt.Fprint*` call in `cmd/` and `pkg/` (26
+call sites) and traced each argument. Logged: node id (random), listen/broadcast
+addresses, byte counts (`len(...)`), peer addresses, durations, and sentinel
+error strings. Nothing logs `item.Data`, plaintext, ciphertext, the password,
+derived keys or the sender-supplied format. Error values reaching logs come from
+xclip exit status, `net` errors (addresses), and crypto sentinels
+(`ErrInvalidPassword`, `ErrReplay`, `ErrStaleMessage` ... — the stale error
+includes only a clock difference in seconds).
+**Fixed:** the wording "rejected unauthenticated payload" was misleading for
+replays and stale timestamps; it now reads "rejected incoming clipboard
+message: <reason>".
+**Guards added (regression, not proof):** (1) an AST test fails the build if any
+`log.*` call references identifiers such as `Data`, `plaintext`, `password`,
+`key` (allowing `len(...)`); verified to fire by injecting a leak. (2) the daemon
+process test asserts sentinel clipboard and password strings never appear in real
+output, including under hostile input.
+**Known gaps:** a Go runtime panic prints a stack trace, and `-password`
+remains on argv until removed. Received-message logs do not include the peer
+address because the handler signature does not carry it (see Deferred).
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a
@@ -360,3 +384,4 @@ for an availability attack the LAN can already mount by saturating the link.
 - `sendBeacon` re-resolves the broadcast address every 3s and ignores errors;
   a broken `-bcast` value fails silently.
 - README references a nonexistent LICENSE file.
+- `transport.Server` handler does not receive the remote address, so "Received/rejected" logs cannot name the peer.

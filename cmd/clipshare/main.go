@@ -179,11 +179,11 @@ func main() {
 			// passing it to the clipboard synchronization engine.
 			decryptedData, _, err := cph.Decrypt(item.Data, string(item.Format))
 			if err != nil {
-				// Authentication failure means the sender does not
-				// have the correct pre-shared password, or the payload
-				// was modified/corrupted.
+				// The error is one of the crypto package's sentinel
+				// errors (bad password/corrupt, unsupported version,
+				// replay, stale timestamp); none contains payload bytes.
 				log.Printf(
-					"rejected unauthenticated payload: %v",
+					"rejected incoming clipboard message: %v",
 					err,
 				)
 				return

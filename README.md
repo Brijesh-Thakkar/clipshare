@@ -194,7 +194,7 @@ go test -v -race ./test/e2e/...
 clipshare/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml             # GitHub Actions CI pipeline (file is go.yml)
+│       └── go.yml             # GitHub Actions CI pipeline
 ├── cmd/
 │   └── clipshare/             # Daemon entry point (main.go)
 ├── pkg/

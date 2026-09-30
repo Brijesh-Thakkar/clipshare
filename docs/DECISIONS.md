@@ -406,6 +406,19 @@ a contact address); I did not put a personal email in a public file.
 
 ---
 
+## 2026-09-30 — M1 complete: closing measurements
+
+Coverage after M1 (`go test -count=1 -cover`, measurement not target), M0 → M1:
+clipboard 47.5 → 47.5; config 93.2 → 93.2; crypto 83.3 → 87.2; discovery
+83.5 → 89.1; protocol 85.0 → 84.4 (slight dip: new defensive error branches
+reachable only via the fuzz/hostile paths); secret new 84.8; sync 83.3–88.1
+(varies run to run, so its tests are timing-sensitive); transport 73.1 → 85.2;
+cmd/clipshare 0 → 8.3 (the daemon process test in test/e2e exercises main but
+is not counted toward that package). `go build`, `go vet`, gofmt, and
+`go test -race ./...` all clean. Nothing has been verified across two real machines.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

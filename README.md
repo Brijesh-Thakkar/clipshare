@@ -3,17 +3,45 @@
 [![Go Version](https://img.shields.io/badge/Go-1.24-00ADD8?style=flat&logo=go)](https://golang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**ClipShare** is a zero-trust, peer-to-peer clipboard synchronization daemon designed for local networks (LAN). It automatically discovers active peers on your network via UDP broadcasts and securely streams end-to-end encrypted clipboard payloads over TCP.
+**ClipShare** is a peer-to-peer clipboard synchronization daemon for local networks (LAN). It discovers peers via UDP broadcast and sends clipboard payloads over TCP, encrypted with a pre-shared password (see the security notice below).
 
 ---
 
 ## Features
 
-- **Zero-Trust Security**: End-to-end encryption using **AES-256-GCM** with key derivation via **Argon2id**. Plaintext clipboard contents never touch the network interface.
+- **Shared-password encryption**: clipboard payloads are encrypted with **AES-256-GCM** using a key derived from a pre-shared password, so plaintext does not cross the network. See the security notice below for what this does and does not protect.
 - **Zero-Configuration Discovery**: Automatic peer discovery using local UDP broadcasting. Nodes dynamically enter and exit the peer registry without a centralized server.
 - **Deduplication Engine**: Built-in state engine to eliminate sync loops and redundant network writes.
 - **Flexible Configuration**: Cascading configuration hierarchy supporting defaults, YAML configuration files, and CLI flags.
 - **Boundary Protections**: Strict maximum payload size bounds to prevent memory exhaustion attacks.
+
+---
+
+## Security notice (read before use)
+
+> **The current key derivation is weak and is being replaced.** The key is
+> `SHA-256(password)`: no salt, no stretching, and it is not Argon2id. Anyone
+> who captures one encrypted message on your network can try password guesses
+> offline at very high speed, so a short or guessable password can be
+> recovered. Use a long random password (20+ random characters) until this is
+> fixed. Earlier versions of this README incorrectly claimed Argon2id.
+
+What the current version provides and does **not** provide:
+
+- **Provides:** confidentiality and tamper detection of clipboard payloads
+  against someone who does not know the password (AES-256-GCM).
+- **Not provided:** this is a shared-secret model, not "zero trust". Anyone
+  who has the password is fully trusted; there is no per-device identity or
+  revocation (changing the password re-keys every device); there is no
+  forward secrecy (a leaked password decrypts previously captured traffic).
+- **Not provided yet:** replay protection (a captured message can currently be
+  re-sent and will overwrite the clipboard), and peer discovery is
+  unauthenticated UDP broadcast, so any LAN host can announce itself as a peer.
+- **Password on the command line** (`-password`) is visible to other local
+  users via `ps` / `/proc/<pid>/cmdline` and is saved in shell history.
+- **Only use ClipShare on networks you trust** until the hardening milestone
+  is complete. Cross-machine operation has not yet been verified on real
+  hardware.
 
 ---
 
@@ -25,7 +53,7 @@
 |                                                                                   |
 |  +------------------+         +------------------+         +-------------------+  |
 |  |  OS Clipboard    | <-----> |   Sync Engine    | <-----> | Crypto Subsystem  |  |
-|  | (X11/Wayland/etc)|         |  (Deduplication) |         | (AES-GCM/Argon2id)|  |
+|  | (X11/Wayland/etc)|         |  (Deduplication) |         | (AES-256-GCM)|  |
 |  +------------------+         +------------------+         +-------------------+  |
 |                                                                      |            |
 |                                                                      v            |
@@ -155,7 +183,7 @@ clipshare/
 ├── pkg/
 │   ├── clipboard/             # OS clipboard abstractions
 │   ├── config/                 # YAML/CLI cascading configuration loader
-│   ├── crypto/                 # AES-256-GCM & Argon2id encryption package
+│   ├── crypto/                 # AES-256-GCM encryption package
 │   ├── discovery/              # UDP peer discovery registry and beaconing
 │   ├── sync/                   # De-duplication and state synchronization engine
 │   └── transport/              # Length-prefixed TCP streaming client/server

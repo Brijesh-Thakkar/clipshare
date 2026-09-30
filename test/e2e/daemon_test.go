@@ -1,0 +1,281 @@
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
+	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/transport"
+)
+
+const (
+	daemonPassword = "PASSWORD-SENTINEL-93f1"
+	secretPayload  = "CLIPBOARD-SENTINEL-8842"
+)
+
+// lockedBuffer is a concurrency-safe io.Writer for capturing daemon logs.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	return c.LocalAddr().(*net.UDPAddr).Port
+}
+
+func eventually(t *testing.T, what string, d time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestDaemonSurvivesHostileInput runs the REAL binary (with a fake xclip
+// backed by a file) and attacks its TCP and UDP ports. It asserts the
+// failure behaviour the project requires: nothing panics, the daemon stays
+// alive and keeps working, replays are not re-applied, and neither
+// clipboard contents nor the password ever reach the logs.
+func TestDaemonSurvivesHostileInput(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+
+	dir := t.TempDir()
+
+	// Fake xclip: -o prints the file, -i stores stdin into it.
+	clipFile := filepath.Join(dir, "clip")
+	binDir := filepath.Join(dir, "bin")
+	if err := os.Mkdir(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fake := "#!/bin/sh\ncase \"$*\" in\n *\" -o\"*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; cat \"$FAKE_CLIP_FILE\" ;;\n *\" -i\"*) cat > \"$FAKE_CLIP_FILE\" ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(binDir, "xclip"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pwFile := filepath.Join(dir, "pw")
+	if err := os.WriteFile(pwFile, []byte(daemonPassword+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bin := filepath.Join(dir, "clipshare")
+	if out, err := exec.Command("go", "build", "-o", bin, "../../cmd/clipshare").CombinedOutput(); err != nil {
+		t.Fatalf("build daemon: %v\n%s", err, out)
+	}
+
+	tcpPort, udpPort := freeTCPPort(t), freeUDPPort(t)
+	tcpAddr := fmt.Sprintf("127.0.0.1:%d", tcpPort)
+	udpAddr := fmt.Sprintf("127.0.0.1:%d", udpPort)
+
+	logs := &lockedBuffer{}
+	cmd := exec.Command(bin,
+		"-listen", tcpAddr,
+		"-bcast-listen", udpAddr,
+		"-bcast", "127.0.0.1:9",
+		"-password-file", pwFile,
+		"-interval", "50ms",
+	)
+	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "FAKE_CLIP_FILE="+clipFile)
+	cmd.Stdout, cmd.Stderr = logs, logs
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	defer func() {
+		_ = cmd.Process.Kill()
+	}()
+
+	eventually(t, "daemon to listen", 15*time.Second, func() bool {
+		return strings.Contains(logs.String(), "listening on")
+	})
+
+	assertAlive := func(stage string) {
+		t.Helper()
+		select {
+		case err := <-exited:
+			t.Fatalf("daemon died after %s: %v\nlogs:\n%s", stage, err, logs.String())
+		default:
+		}
+	}
+
+	send := func(item clipboard.Item) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return transport.Send(ctx, tcpAddr, item)
+	}
+
+	clip := func() string {
+		b, _ := os.ReadFile(clipFile)
+		return string(b)
+	}
+
+	// The test peer, with the correct password.
+	good, err := clipcrypto.NewCipher(daemonPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad, err := clipcrypto.NewCipherWithParams("wrong-password", clipcrypto.Params{Time: 1, MemoryKiB: 64, Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	format := string(clipboard.FormatText)
+	sender := clipcrypto.SenderID{9, 9, 9}
+
+	// --- hostile TCP input -------------------------------------------------
+	raw := func(b []byte, closeEarly bool) {
+		c, err := net.Dial("tcp", tcpAddr)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		_, _ = c.Write(b)
+		if closeEarly {
+			c.Close()
+			return
+		}
+		_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		_, _ = c.Read(make([]byte, 1))
+		c.Close()
+	}
+	var huge [5]byte
+	binary.BigEndian.PutUint32(huge[:4], 0xFFFFFFFF)
+	huge[4] = 1
+	for _, b := range [][]byte{
+		{},                               // connect + disconnect
+		{0x00, 0x00},                     // truncated length
+		{0, 0, 0, 0},                     // zero length
+		{0, 0, 0, 1, 1},                  // zero-length payload (format only)
+		{0, 0, 0, 9, 1, 'a', 'b'},        // disconnect mid-message
+		huge[:],                          // 4 GiB claim
+		[]byte("GET / HTTP/1.1\r\n\r\n"), // wrong protocol
+	} {
+		raw(b, true)
+	}
+	assertAlive("malformed TCP frames")
+
+	// Well-formed frame, but encrypted with the WRONG password.
+	wrong, _ := bad.Encrypt([]byte(secretPayload+"-wrong"), sender, format)
+	if err := send(clipboard.Item{Data: wrong, Format: clipboard.FormatText}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	// Well-formed frame whose ciphertext is garbage.
+	if err := send(clipboard.Item{Data: bytes.Repeat([]byte{0xAB}, 64), Format: clipboard.FormatText}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	// A v1-style peer (no version byte / older scheme).
+	if err := send(clipboard.Item{Data: bytes.Repeat([]byte{0x01}, 40), Format: clipboard.FormatText}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	// Authentic message with an empty plaintext.
+	empty, _ := good.Encrypt(nil, sender, format)
+	if err := send(clipboard.Item{Data: empty, Format: clipboard.FormatText}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	// --- hostile UDP input ---------------------------------------------------
+	u, err := net.Dial("udp", udpAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range [][]byte{
+		[]byte("garbage"), []byte(`{"id":"evil","addr":"127.0.0.1:1"}`),
+		bytes.Repeat([]byte("A"), 60000), {}, []byte(`{"id":`),
+	} {
+		_, _ = u.Write(p)
+	}
+	u.Close()
+
+	time.Sleep(200 * time.Millisecond)
+	assertAlive("bad-password, garbage and malformed-beacon input")
+	if got := clip(); got != "" {
+		t.Fatalf("hostile input changed the clipboard: %q", got)
+	}
+
+	// --- the daemon still serves a legitimate peer ---------------------------
+	legit, _ := good.Encrypt([]byte(secretPayload), sender, format)
+	if err := send(clipboard.Item{Data: legit, Format: clipboard.FormatText}); err != nil {
+		t.Fatalf("send legit: %v", err)
+	}
+	eventually(t, "legit message applied", 3*time.Second, func() bool { return clip() == secretPayload })
+
+	// --- replay: same captured bytes again must NOT be re-applied -------------
+	if err := os.WriteFile(clipFile, []byte("user copied something else"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := send(clipboard.Item{Data: legit, Format: clipboard.FormatText}); err != nil {
+		t.Fatalf("send replay: %v", err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if got := clip(); got != "user copied something else" {
+		t.Fatalf("REPLAY SUCCEEDED: clipboard overwritten with %q", got)
+	}
+	assertAlive("replay")
+
+	// --- clean shutdown --------------------------------------------------------
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not exit on SIGTERM")
+	}
+
+	out := logs.String()
+	t.Logf("daemon logs:\n%s", out)
+	for _, forbidden := range []string{secretPayload, daemonPassword, "panic", "goroutine "} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("logs contain %q:\n%s", forbidden, out)
+		}
+	}
+	if !strings.Contains(out, "clipshare stopped") {
+		t.Errorf("no clean-shutdown line in logs:\n%s", out)
+	}
+	if !strings.Contains(out, "rejected") {
+		t.Errorf("rejections were not logged:\n%s", out)
+	}
+}

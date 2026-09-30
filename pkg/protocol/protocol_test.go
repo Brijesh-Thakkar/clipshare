@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"io"
+	"runtime"
 	"testing"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
@@ -221,5 +223,43 @@ func TestReadFrameTruncatedPayload(t *testing.T) {
 
 	if err == nil {
 		t.Fatal("expected error for truncated frame payload")
+	}
+}
+
+// TestReadFrameDoesNotPreallocateDeclaredLength: a hostile peer declares a
+// near-maximum length and then sends almost nothing. Memory must track the
+// bytes actually received, not the length the peer claims, otherwise each
+// idle connection pins MaxPayloadSize of RAM. (Against the old parser this
+// failed: 10493272 bytes allocated for 4 bytes received.)
+func TestReadFrameDoesNotPreallocateDeclaredLength(t *testing.T) {
+	var hdr [5]byte
+	binary.BigEndian.PutUint32(hdr[:4], MaxPayloadSize) // claims ~10 MiB
+	hdr[4] = TypeFormatText
+	r := io.MultiReader(bytes.NewReader(hdr[:]), bytes.NewReader([]byte("tiny")))
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err := ReadFrame(r)
+	runtime.ReadMemStats(&after)
+
+	if err == nil {
+		t.Fatal("truncated frame must fail")
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
+		t.Fatalf("allocated %d bytes for a frame that delivered 4; want < 1 MiB", got)
+	}
+}
+
+func TestReadFrameLimitHonoursCallerLimit(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteFrame(&buf, clipboard.Item{Data: make([]byte, 2000), Format: clipboard.FormatText}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFrameLimit(bytes.NewReader(buf.Bytes()), 1000); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("got %v, want ErrPayloadTooLarge", err)
+	}
+	if _, err := ReadFrameLimit(bytes.NewReader(buf.Bytes()), 4000); err != nil {
+		t.Fatalf("within limit: %v", err)
 	}
 }

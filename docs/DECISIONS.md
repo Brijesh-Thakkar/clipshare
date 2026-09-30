@@ -369,6 +369,43 @@ address because the handler signature does not carry it (see Deferred).
 
 ---
 
+## 2026-09-30 — M1.9 Fuzzing results
+
+Targets: `FuzzReadFrame` (frame parser: never panics, output ≤ ceiling, any
+accepted frame re-encodes byte-for-byte), `FuzzParseBeacon` (parser plus
+registration; table bounded), `FuzzDecrypt` (arbitrary bytes and claimed
+format; seeds are valid messages so mutations reach header/AAD/replay code),
+`FuzzRoundTrip` (property: decrypt(encrypt(x)) == x, sender preserved, a
+different format is rejected).
+**Measured, this machine (i5-13420H, 12 threads; the four runs were concurrent,
+so per-target throughput is lower than a solo run), 120 s each, `-parallel 3`:**
+
+| target | executions | execs/s (avg-ish) | corpus growth | findings |
+|---|---|---|---|---|
+| FuzzReadFrame | 3,213,652 | (reported 0/s at end, ~27k/s mean) | 17 | none |
+| FuzzParseBeacon | 4,385,645 | ~22,000 | 302 | none |
+| FuzzDecrypt | 1,675,828 | ~8,600 | 7 | none |
+| FuzzRoundTrip | 653,711 | ~3,300 | 5 | none |
+
+**No crashes, no invariant violations.** Caveats: 2 minutes is a smoke-level
+run, not exhaustive assurance; `FuzzDecrypt` inputs almost never pass AEAD
+verification so it mainly covers the parse-before-authenticate path (by
+design nothing else is reachable without the key). The fuzz corpus lives in the
+Go build cache, not the repo; only seeds are committed. Longer runs (hours) are
+worth doing before a release. One of my own invariants (successful decrypt
+returns non-nil plaintext) was wrong for empty messages and was removed —
+a test bug, not a product bug.
+
+## 2026-09-30 — M1.10 Threat model and SECURITY.md
+
+`docs/THREAT_MODEL.md` lists assets, attackers (A1–A5), what each mitigation
+covers and which test proves it, and 12 explicit non-protections. `SECURITY.md`
+points to GitHub private vulnerability reporting. **Owner action needed:**
+confirm private vulnerability reporting is enabled on the repository (or supply
+a contact address); I did not put a personal email in a public file.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

@@ -147,6 +147,9 @@ func main() {
 		*bcastAddr,
 	)
 
+	// Only holders of the password can announce themselves as peers.
+	registry.SetAuthenticator(cph.BeaconAuth())
+
 	if err := registry.Start(ctx); err != nil {
 		log.Fatalf("failed to start peer discovery: %v", err)
 	}

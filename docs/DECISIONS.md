@@ -311,6 +311,40 @@ Every limit is verified by a mutation check (disabling the caps fails the tests)
 
 ---
 
+## 2026-09-30 — M1.6b Hostile beacons: authenticate discovery with an HMAC
+
+**Context:** a beacon is an unauthenticated UDP datagram from an unknown party,
+and we dial what it says. Audit found: 64 KiB read buffer; unbounded peer map
+(memory growth by ID spoofing); any sender could overwrite an existing peer's
+entry by reusing its ID (peer hijack); no field validation. The earlier
+source-IP fix removed "dial any third-party IP" but a forged beacon could still
+redirect our clipboard traffic to the forger's own host.
+**Options:** (a) caps and validation only — cannot distinguish a real peer from
+a spoof, so a spoof flood evicts real peers from a bounded table; (b) HMAC every
+beacon with a key derived from the password, so only password holders can
+announce; (c) full handshake before trusting a peer — the future Noise work.
+**Decision:** (a)+(b). HMAC-SHA256 under an HKDF-separated key
+("clipshare v2 beacon auth key"), over a length-prefixed encoding of
+`id, addr, timestamp`; ±60 s freshness window; drop unsigned/forged beacons;
+1 KiB datagram cap, 128-byte field cap, control characters rejected, table
+capped at 64 peers, unusable source addresses (unspecified/multicast) ignored.
+`parseBeacon` is separate from the socket loop so it can be fuzzed (M1.9).
+**Residual risk (honest):** a genuine beacon captured and re-sent from another
+host within 60 s registers that host's IP under the real peer's ID for one
+beacon interval (3 s) — we would send that host our (still AES-GCM encrypted)
+message, and the real peer would miss it. It cannot inject or read clipboard
+content. Binding the beacon to the sender's source IP would stop it, but the
+sender cannot reliably know its own outward IP (multi-homed, docker bridges).
+Also: beacons are not encrypted, so the node id and TCP port are visible to the
+LAN (already true of any TCP listener).
+**BREAKING:** unsigned (v1-style) beacons are ignored by upgraded nodes; the
+peers must all upgrade together. Nodes without a password cannot join.
+**Not added:** a per-source UDP rate limit. Cost per datagram is one bounded
+JSON parse and (if it parses) one HMAC, microseconds; the limit would add state
+for an availability attack the LAN can already mount by saturating the link.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

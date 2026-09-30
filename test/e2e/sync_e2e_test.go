@@ -145,6 +145,8 @@ func newTestNode(t *testing.T, id, password, udpListenAddr, bcastTargetAddr stri
 		bcastTargetAddr,
 	)
 
+	registry.SetAuthenticator(cph.BeaconAuth())
+
 	engine := syncengine.NewEngine(
 		board,
 		50*time.Millisecond,

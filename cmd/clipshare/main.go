@@ -16,6 +16,7 @@ import (
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/secret"
 	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/transport"
 )
@@ -42,7 +43,13 @@ func main() {
 	password := flag.String(
 		"password",
 		"",
-		"pre-shared password for encrypting clipboard data over the network",
+		"DEPRECATED, insecure (visible in ps and shell history): use -password-file",
+	)
+
+	passwordFile := flag.String(
+		"password-file",
+		"",
+		"file containing the pre-shared password (must be mode 0600 and owned by you); \"-\" reads stdin",
 	)
 
 	pollInterval := flag.Duration(
@@ -57,9 +64,11 @@ func main() {
 		log.Fatal("-listen flag is required")
 	}
 
-	if *password == "" {
-		log.Fatal("-password flag is required for secure sync")
+	pw, err := resolvePassword(*password, *passwordFile, secret.NewLoader(), os.Stderr)
+	if err != nil {
+		log.Fatal(err)
 	}
+	*password = pw
 
 	if *pollInterval <= 0 {
 		log.Fatal("-interval must be greater than zero")

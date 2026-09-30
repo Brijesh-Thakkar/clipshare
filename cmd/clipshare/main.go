@@ -106,6 +106,9 @@ func main() {
 
 	nodeID := hex.EncodeToString(nodeIDBytes)
 
+	var senderID clipcrypto.SenderID
+	copy(senderID[:], nodeIDBytes)
+
 	log.Printf("clipshare node ID: %s", nodeID)
 
 	// Initialize the native OS clipboard implementation.
@@ -167,7 +170,7 @@ func main() {
 
 			// Decrypt and authenticate the received payload before
 			// passing it to the clipboard synchronization engine.
-			decryptedData, err := cph.Decrypt(item.Data)
+			decryptedData, _, err := cph.Decrypt(item.Data, string(item.Format))
 			if err != nil {
 				// Authentication failure means the sender does not
 				// have the correct pre-shared password, or the payload
@@ -209,7 +212,7 @@ func main() {
 			// Encrypt the clipboard payload exactly once before the
 			// fan-out begins. Every peer receives the same authenticated
 			// ciphertext.
-			encryptedData, err := cph.Encrypt(item.Data)
+			encryptedData, err := cph.Encrypt(item.Data, senderID, string(item.Format))
 			if err != nil {
 				log.Printf(
 					"failed to encrypt clipboard item: %v",

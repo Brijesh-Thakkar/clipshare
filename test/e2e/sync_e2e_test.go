@@ -178,7 +178,7 @@ func (n *testNode) start(t *testing.T) {
 		defer n.wg.Done()
 
 		_ = n.server.Serve(n.ctx, func(item clipboard.Item) {
-			decrypted, err := n.cipher.Decrypt(item.Data)
+			decrypted, _, err := n.cipher.Decrypt(item.Data, string(item.Format))
 			if err != nil {
 				return
 			}
@@ -197,7 +197,7 @@ func (n *testNode) start(t *testing.T) {
 		defer n.wg.Done()
 
 		_ = n.engine.StartWatcher(n.ctx, func(item clipboard.Item) {
-			encrypted, err := n.cipher.Encrypt(item.Data)
+			encrypted, err := n.cipher.Encrypt(item.Data, clipcrypto.SenderID{}, string(item.Format))
 			if err != nil {
 				return
 			}

@@ -15,9 +15,11 @@ import (
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -101,33 +103,67 @@ func NewCipherWithParams(password string, p Params) (*Cipher, error) {
 	return &Cipher{aead: aead}, nil
 }
 
+// SenderID identifies the sending node inside an envelope.
+//
+// Under a pre-shared password this is a label, not an identity proof: any
+// password holder can claim any SenderID. Binding it into the AAD only
+// guarantees it cannot be altered independently of the ciphertext.
+type SenderID [8]byte
+
+const headerLen = 1 + len(SenderID{}) // version + sender
+
+// aad builds the associated data: version || sender || len(format) || format.
+// Everything the receiver trusts outside the ciphertext body is covered, so
+// changing any of it makes the GCM tag check fail.
+func aad(version byte, sender SenderID, format string) []byte {
+	out := make([]byte, 0, headerLen+2+len(format))
+	out = append(out, version)
+	out = append(out, sender[:]...)
+	out = binary.BigEndian.AppendUint16(out, uint16(len(format)))
+	return append(out, format...)
+}
+
 // Encrypt returns:
 //
-//	[ version (1) ][ nonce (12, random) ][ ciphertext ][ tag (16) ]
-func (c *Cipher) Encrypt(plaintext []byte) ([]byte, error) {
-	out := make([]byte, 1+nonceLen, 1+nonceLen+len(plaintext)+c.aead.Overhead())
-	out[0] = Version
+//	[ version (1) ][ sender (8) ][ nonce (12, random) ][ ciphertext ][ tag (16) ]
+//
+// format (the clipboard MIME type carried in the frame header) and sender
+// are authenticated as associated data.
+func (c *Cipher) Encrypt(plaintext []byte, sender SenderID, format string) ([]byte, error) {
+	if len(format) > math.MaxUint16 {
+		return nil, errors.New("format too long")
+	}
 
-	if _, err := io.ReadFull(rand.Reader, out[1:1+nonceLen]); err != nil {
+	out := make([]byte, headerLen+nonceLen, headerLen+nonceLen+len(plaintext)+c.aead.Overhead())
+	out[0] = Version
+	copy(out[1:], sender[:])
+
+	nonce := out[headerLen : headerLen+nonceLen]
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, fmt.Errorf("generate nonce: %w", err)
 	}
 
-	return c.aead.Seal(out, out[1:1+nonceLen], plaintext, nil), nil
+	return c.aead.Seal(out, nonce, plaintext, aad(Version, sender, format)), nil
 }
 
 // Decrypt authenticates and decrypts a message produced by Encrypt.
-func (c *Cipher) Decrypt(msg []byte) ([]byte, error) {
-	if len(msg) < 1+nonceLen+c.aead.Overhead() {
-		return nil, ErrCiphertextTooShort
+// format must be the format the frame header claims; if it (or the sender,
+// or the version) was altered in transit, authentication fails.
+func (c *Cipher) Decrypt(msg []byte, format string) ([]byte, SenderID, error) {
+	var sender SenderID
+
+	if len(msg) < headerLen+nonceLen+c.aead.Overhead() {
+		return nil, sender, ErrCiphertextTooShort
 	}
 	if msg[0] != Version {
-		return nil, ErrUnsupportedVersion
+		return nil, sender, ErrUnsupportedVersion
 	}
+	copy(sender[:], msg[1:headerLen])
 
-	nonce := msg[1 : 1+nonceLen]
-	plaintext, err := c.aead.Open(nil, nonce, msg[1+nonceLen:], nil)
+	nonce := msg[headerLen : headerLen+nonceLen]
+	plaintext, err := c.aead.Open(nil, nonce, msg[headerLen+nonceLen:], aad(msg[0], sender, format))
 	if err != nil {
-		return nil, ErrInvalidPassword
+		return nil, SenderID{}, ErrInvalidPassword
 	}
-	return plaintext, nil
+	return plaintext, sender, nil
 }

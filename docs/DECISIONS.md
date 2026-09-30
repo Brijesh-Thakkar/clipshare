@@ -194,6 +194,27 @@ dipped 83.3% → 80.0% (unreachable stdlib-error branches); revisited in M1.9.
 
 ---
 
+## 2026-09-30 — M1.3 AAD binds version, sender and format
+
+**Context:** AAD was nil, so the frame's format field and any header data were
+unauthenticated relative to the ciphertext. **Options:** (a) bind the wire
+format *byte*; (b) bind the MIME *string* (`clipboard.Format`). **Decision:** (b),
+length-prefixed: `AAD = version || sender(8) || len(format)(2) || format`.
+**Why:** the transport layer hands the crypto layer a `clipboard.Item` whose
+format is the string; binding the string avoids crypto importing protocol and
+keeps working as formats are added in M3. Length-prefixing prevents field
+ambiguity. **Honest scope:** today only one format exists, so a format-flip is
+latent until M3 adds images; the fix lands first so M3 cannot ship without it.
+Verified by mutation: replacing the AAD with nil fails the new tests.
+**Sender identity caveat:** the 8-byte sender is authenticated *as unmodified*
+but not *as genuine*: any password holder can put any SenderID in a message
+(PSK model). It is a label for replay tracking (M1.5) and logs, not an
+authorization mechanism. Real per-device identity is the future Noise work.
+**Consequences:** envelope is now `[0x02][sender 8][nonce 12][ct][tag]` (still v2:
+v2 is unreleased, evolving it inside M1 is not a further break).
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

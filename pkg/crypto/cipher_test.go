@@ -7,6 +7,11 @@ import (
 )
 
 // testParams keeps unit tests fast; production uses DefaultParams.
+var (
+	testSender = SenderID{1, 2, 3, 4, 5, 6, 7, 8}
+	testFormat = "text/plain;charset=utf-8"
+)
+
 var testParams = Params{Time: 1, MemoryKiB: 64, Threads: 1}
 
 func newTestCipher(t *testing.T, password string) *Cipher {
@@ -23,7 +28,7 @@ func TestEncryptDecrypt(t *testing.T) {
 	password := "correct-password"
 	c := newTestCipher(t, password)
 
-	ciphertext, err := c.Encrypt(plaintext)
+	ciphertext, err := c.Encrypt(plaintext, testSender, testFormat)
 	if err != nil {
 		t.Fatalf("Encrypt() failed: %v", err)
 	}
@@ -32,7 +37,7 @@ func TestEncryptDecrypt(t *testing.T) {
 		t.Fatal("Encrypt() returned empty ciphertext")
 	}
 
-	decrypted, err := c.Decrypt(ciphertext)
+	decrypted, _, err := c.Decrypt(ciphertext, testFormat)
 	if err != nil {
 		t.Fatalf("Decrypt() failed: %v", err)
 	}
@@ -52,12 +57,12 @@ func TestDecryptWithWrongPassword(t *testing.T) {
 	c := newTestCipher(t, password)
 	other := newTestCipher(t, "wrong-password")
 
-	ciphertext, err := c.Encrypt(plaintext)
+	ciphertext, err := c.Encrypt(plaintext, testSender, testFormat)
 	if err != nil {
 		t.Fatalf("Encrypt() failed: %v", err)
 	}
 
-	_, err = other.Decrypt(ciphertext)
+	_, _, err = other.Decrypt(ciphertext, testFormat)
 	if err == nil {
 		t.Fatal("Decrypt() succeeded with wrong password")
 	}
@@ -76,12 +81,12 @@ func TestEncryptProducesDifferentCiphertext(t *testing.T) {
 	password := "correct-password"
 	c := newTestCipher(t, password)
 
-	first, err := c.Encrypt(plaintext)
+	first, err := c.Encrypt(plaintext, testSender, testFormat)
 	if err != nil {
 		t.Fatalf("first Encrypt() failed: %v", err)
 	}
 
-	second, err := c.Encrypt(plaintext)
+	second, err := c.Encrypt(plaintext, testSender, testFormat)
 	if err != nil {
 		t.Fatalf("second Encrypt() failed: %v", err)
 	}
@@ -97,7 +102,7 @@ func TestDecryptRejectsShortCiphertext(t *testing.T) {
 	password := "correct-password"
 	c := newTestCipher(t, password)
 
-	_, err := c.Decrypt([]byte("too-short"))
+	_, _, err := c.Decrypt([]byte("too-short"), testFormat)
 	if err == nil {
 		t.Fatal("Decrypt() succeeded with invalid ciphertext")
 	}
@@ -116,7 +121,7 @@ func TestDecryptRejectsTamperedCiphertext(t *testing.T) {
 	password := "correct-password"
 	c := newTestCipher(t, password)
 
-	ciphertext, err := c.Encrypt(plaintext)
+	ciphertext, err := c.Encrypt(plaintext, testSender, testFormat)
 	if err != nil {
 		t.Fatalf("Encrypt() failed: %v", err)
 	}
@@ -127,7 +132,7 @@ func TestDecryptRejectsTamperedCiphertext(t *testing.T) {
 	// Flip one bit in the encrypted payload.
 	tampered[len(tampered)-1] ^= 1
 
-	_, err = c.Decrypt(tampered)
+	_, _, err = c.Decrypt(tampered, testFormat)
 	if err == nil {
 		t.Fatal("Decrypt() succeeded with tampered ciphertext")
 	}
@@ -154,8 +159,8 @@ func TestKeyDerivationIsNotBareSHA256(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg, _ := c.Encrypt([]byte("x"))
-	if _, err := d.Decrypt(msg); err == nil {
+	msg, _ := c.Encrypt([]byte("x"), testSender, testFormat)
+	if _, _, err := d.Decrypt(msg, testFormat); err == nil {
 		t.Fatal("different KDF params must not interoperate")
 	}
 }
@@ -163,11 +168,11 @@ func TestKeyDerivationIsNotBareSHA256(t *testing.T) {
 func TestSamePasswordSameKeyAcrossInstances(t *testing.T) {
 	a := newTestCipher(t, "shared")
 	b := newTestCipher(t, "shared")
-	msg, err := a.Encrypt([]byte("hello"))
+	msg, err := a.Encrypt([]byte("hello"), testSender, testFormat)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := b.Decrypt(msg)
+	got, _, err := b.Decrypt(msg, testFormat)
 	if err != nil || string(got) != "hello" {
 		t.Fatalf("peers with the same password must interoperate: %v", err)
 	}
@@ -175,9 +180,9 @@ func TestSamePasswordSameKeyAcrossInstances(t *testing.T) {
 
 func TestDecryptRejectsUnknownVersion(t *testing.T) {
 	c := newTestCipher(t, "pw")
-	msg, _ := c.Encrypt([]byte("hello"))
+	msg, _ := c.Encrypt([]byte("hello"), testSender, testFormat)
 	msg[0] = 0x01
-	if _, err := c.Decrypt(msg); !errors.Is(err, ErrUnsupportedVersion) {
+	if _, _, err := c.Decrypt(msg, testFormat); !errors.Is(err, ErrUnsupportedVersion) {
 		t.Fatalf("got %v, want ErrUnsupportedVersion", err)
 	}
 }
@@ -200,5 +205,47 @@ func BenchmarkNewCipherDefaultParams(b *testing.B) {
 		if _, err := NewCipher("benchmark-password"); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestAADBindsFormat(t *testing.T) {
+	c := newTestCipher(t, "pw")
+	msg, err := c.Encrypt([]byte("payload"), testSender, "text/plain;charset=utf-8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An attacker rewriting the frame's format field (text -> image) must
+	// not get the receiver to accept the body under the new format.
+	if _, _, err := c.Decrypt(msg, "image/png"); !errors.Is(err, ErrInvalidPassword) {
+		t.Fatalf("format tampering accepted: %v", err)
+	}
+}
+
+func TestAADBindsSender(t *testing.T) {
+	c := newTestCipher(t, "pw")
+	msg, _ := c.Encrypt([]byte("payload"), testSender, testFormat)
+
+	forged := append([]byte(nil), msg...)
+	forged[1] ^= 0xff // rewrite the sender field in the clear header
+	if _, _, err := c.Decrypt(forged, testFormat); !errors.Is(err, ErrInvalidPassword) {
+		t.Fatalf("sender tampering accepted: %v", err)
+	}
+}
+
+func TestDecryptReturnsAuthenticatedSender(t *testing.T) {
+	c := newTestCipher(t, "pw")
+	msg, _ := c.Encrypt([]byte("payload"), testSender, testFormat)
+	_, sender, err := c.Decrypt(msg, testFormat)
+	if err != nil || sender != testSender {
+		t.Fatalf("sender = %v err = %v", sender, err)
+	}
+}
+
+func TestAADDistinguishesFieldBoundaries(t *testing.T) {
+	// Length-prefixing the format prevents ambiguity between fields.
+	a := aad(Version, SenderID{1}, "ab")
+	b := aad(Version, SenderID{1}, "a")
+	if string(a) == string(b) {
+		t.Fatal("distinct headers produced identical AAD")
 	}
 }

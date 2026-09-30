@@ -3,6 +3,7 @@ package crypto
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"testing"
 )
 
@@ -247,5 +248,59 @@ func TestAADDistinguishesFieldBoundaries(t *testing.T) {
 	b := aad(Version, SenderID{1}, "a")
 	if string(a) == string(b) {
 		t.Fatal("distinct headers produced identical AAD")
+	}
+}
+
+// TestNoncesAreUniqueAcrossConcurrentSenders exercises the property the
+// design relies on: many independent senders sharing one key must never
+// reuse a (key, nonce) pair. Random 96-bit nonces make a collision
+// astronomically unlikely (see docs/DECISIONS.md, M1.4); this test would
+// catch a regression to a low-entropy or counter-from-zero nonce scheme.
+func TestNoncesAreUniqueAcrossConcurrentSenders(t *testing.T) {
+	const senders, perSender = 8, 5000
+
+	c := newTestCipher(t, "pw")
+	type key [nonceLen]byte
+
+	var (
+		mu   sync.Mutex
+		seen = make(map[key]struct{}, senders*perSender)
+		wg   sync.WaitGroup
+	)
+
+	for s := 0; s < senders; s++ {
+		wg.Add(1)
+		go func(s int) {
+			defer wg.Done()
+			id := SenderID{byte(s)}
+			local := make([]key, 0, perSender)
+			for i := 0; i < perSender; i++ {
+				msg, err := c.Encrypt([]byte("x"), id, testFormat)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				var k key
+				copy(k[:], msg[headerLen:headerLen+nonceLen])
+				local = append(local, k)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, k := range local {
+				if _, dup := seen[k]; dup {
+					t.Errorf("nonce reused: %x", k)
+				}
+				seen[k] = struct{}{}
+			}
+		}(s)
+	}
+	wg.Wait()
+}
+
+func TestNonceIsNotAllZero(t *testing.T) {
+	c := newTestCipher(t, "pw")
+	msg, _ := c.Encrypt([]byte("x"), testSender, testFormat)
+	if bytes.Equal(msg[headerLen:headerLen+nonceLen], make([]byte, nonceLen)) {
+		t.Fatal("nonce is all zero")
 	}
 }

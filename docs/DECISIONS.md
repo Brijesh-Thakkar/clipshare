@@ -215,6 +215,36 @@ v2 is unreleased, evolving it inside M1 is not a further break).
 
 ---
 
+## 2026-09-30 — M1.4 Nonce management: keep random 96-bit nonces (analysis)
+
+**Context:** one shared key, many independent senders, no coordination. AES-GCM
+requires every (key, nonce) pair to be used at most once.
+**What nonce reuse breaks (why this matters):** two messages under the same key
+and nonce leak the XOR of their plaintexts (keystream reuse), and the two tags
+let an attacker solve for the GHASH authentication key H, after which they can
+**forge valid messages** and so inject arbitrary clipboard contents to every
+peer. It is catastrophic, not a graceful degradation.
+**Options:** (a) random 96-bit nonce per message; (b) counter nonce per sender —
+unsafe across senders unless each has a unique prefix, and a 12-byte nonce
+leaves no room for a collision-safe random prefix plus a useful counter
+(a 32-bit random prefix collides between two senders with p≈2^-32 *per pair*,
+which is far worse than option (a)); (c) per-sender-session subkeys via HKDF
+with a counter nonce (unique by construction, extra header + state);
+(d) XChaCha20-Poly1305 (192-bit nonce) — rejected: AES-256-GCM is the accepted v1 baseline.
+**Birthday bound for (a):** p ≈ n² / 2^97 for n total messages under one key.
+n = 2^25 (3.4×10^7: e.g. 10 devices × 1000 copies/day for 10 years) gives
+≈2^-47 (~7×10^-15). NIST SP 800-38D caps random-nonce use at 2^32 invocations
+(p ≤ 2^-33). A clipboard tool copying at human speed cannot approach that.
+**Decision:** keep (a). Not unsafe for this workload, so no change is warranted;
+(c) would add complexity and state for no meaningful gain. **Consequences:**
+(1) the key must be rotated (password change) long before 2^32 messages —
+irrelevant in practice but recorded as the limit; (2) a broken system RNG would
+be catastrophic: `Encrypt` returns an error rather than proceeding if
+`crypto/rand` fails (Go's crypto/rand does not fall back to weak sources).
+A concurrency test (8 senders × 5000 messages) locks in uniqueness.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

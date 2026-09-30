@@ -68,7 +68,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	*password = pw
+
+	// Derive keys ONCE. Argon2id is deliberately expensive (tens of ms,
+	// 64 MiB) and must never run per message.
+	cph, err := clipcrypto.NewCipher(pw)
+	if err != nil {
+		log.Fatalf("failed to derive encryption key: %v", err)
+	}
 
 	if *pollInterval <= 0 {
 		log.Fatal("-interval must be greater than zero")
@@ -161,10 +167,7 @@ func main() {
 
 			// Decrypt and authenticate the received payload before
 			// passing it to the clipboard synchronization engine.
-			decryptedData, err := clipcrypto.Decrypt(
-				item.Data,
-				*password,
-			)
+			decryptedData, err := cph.Decrypt(item.Data)
 			if err != nil {
 				// Authentication failure means the sender does not
 				// have the correct pre-shared password, or the payload
@@ -206,10 +209,7 @@ func main() {
 			// Encrypt the clipboard payload exactly once before the
 			// fan-out begins. Every peer receives the same authenticated
 			// ciphertext.
-			encryptedData, err := clipcrypto.Encrypt(
-				item.Data,
-				*password,
-			)
+			encryptedData, err := cph.Encrypt(item.Data)
 			if err != nil {
 				log.Printf(
 					"failed to encrypt clipboard item: %v",

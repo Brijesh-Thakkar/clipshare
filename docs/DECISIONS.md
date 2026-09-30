@@ -159,6 +159,41 @@ tangled into security commits.
 
 ---
 
+## 2026-09-30 — M1.2 Argon2id key derivation (BREAKING wire change, envelope v2)
+
+**Context:** key was `SHA-256(password)`, re-derived per message: unsalted,
+unstretched. **Measured** (i5-13420H, Go 1.26, single derivation): SHA-256
+≈ 230 ns; Argon2id(t=3, m=64 MiB, p=4) ≈ 42.5 ms → ~185,000× more work per
+password guess on CPU, and memory-hardness widens the gap further on GPUs/ASICs.
+**Options for parameters:** OWASP minimum (19 MiB, t=2, p=1: 17.8 ms measured);
+RFC 9106 second recommendation (64 MiB, t=3, p=4: 42.5 ms). **Decision:** the
+RFC 9106 option. **Why:** derivation happens once at startup, so ~43 ms is free
+for us but costly per attacker guess; 64 MiB is fine on a Raspberry Pi class
+device. Not yet measured on such a device (unverified).
+**Salt (the honest tradeoff):** all peers know only the password, so the salt
+cannot be random per node. We use a fixed application salt
+(`clipshare/v2/argon2id/psk-salt`). It gives domain separation but NOT
+per-user uniqueness: an attacker can precompute one table of
+(common password → key) that works against *every* ClipShare deployment.
+Argon2id cost limits that (each entry ≈ 43 ms + 64 MiB), but the real defence
+is a long random password. Alternatives rejected for now: user-supplied
+"network name" salt (extra config that users will leave at default); salt
+transmitted in the clear by the first node (requires a handshake and lets an
+attacker force weaker salts; needs a real protocol = the future Noise work).
+**HKDF:** master key → HKDF-SHA256 with a purpose string gives the message key,
+so future sub-keys (e.g. per-session keys, M1.4) are independent of each other.
+**Dependency note:** added `golang.org/x/crypto` (argon2; not in stdlib) and its
+transitive `golang.org/x/sys`. Pinned to v0.45.0 because newer releases raise
+go.mod's minimum Go to 1.26. `crypto/hkdf` is stdlib (Go ≥1.24), so no x/crypto/hkdf.
+**BREAKING:** envelope is now `[0x02][nonce][ct][tag]`. v1 peers cannot
+interoperate (v1 → v2: "unsupported version"/auth failure; v2 → v1: auth failure).
+The Cipher type replaces package-level Encrypt/Decrypt, so the crypto and e2e
+tests were mechanically adapted to the new API (assertions unchanged).
+**Consequences:** startup takes ~50 ms + 64 MiB transient. Coverage of pkg/crypto
+dipped 83.3% → 80.0% (unreachable stdlib-error branches); revisited in M1.9.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

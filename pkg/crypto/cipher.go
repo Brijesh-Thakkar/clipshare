@@ -59,9 +59,10 @@ var DefaultParams = Params{Time: 3, MemoryKiB: 64 * 1024, Threads: 4}
 var kdfSalt = []byte("clipshare/v2/argon2id/psk-salt")
 
 const (
-	kdfKeyLen  = 32
-	infoMsgKey = "clipshare v2 message key"
-	nonceLen   = 12
+	kdfKeyLen     = 32
+	infoMsgKey    = "clipshare v2 message key"
+	infoBeaconKey = "clipshare v2 beacon auth key"
+	nonceLen      = 12
 )
 
 // Cipher seals and opens messages. It is safe for concurrent use.
@@ -69,9 +70,10 @@ const (
 // Decrypt also enforces replay protection, so a Cipher used to receive
 // carries state (the seen-message cache). Use one Cipher per process.
 type Cipher struct {
-	aead   cipher.AEAD
-	now    func() time.Time
-	replay *replayGuard
+	aead      cipher.AEAD
+	beaconKey []byte
+	now       func() time.Time
+	replay    *replayGuard
 }
 
 // Option customises a Cipher.
@@ -123,6 +125,11 @@ func NewCipherWithParams(password string, p Params, opts ...Option) (*Cipher, er
 		return nil, fmt.Errorf("derive message key: %w", err)
 	}
 
+	beaconKey, err := hkdf.Key(sha256.New, master, nil, infoBeaconKey, kdfKeyLen)
+	if err != nil {
+		return nil, fmt.Errorf("derive beacon key: %w", err)
+	}
+
 	block, err := aes.NewCipher(msgKey)
 	if err != nil {
 		return nil, fmt.Errorf("init aes: %w", err)
@@ -132,7 +139,7 @@ func NewCipherWithParams(password string, p Params, opts ...Option) (*Cipher, er
 		return nil, fmt.Errorf("init gcm: %w", err)
 	}
 
-	return &Cipher{aead: aead, now: o.now, replay: newReplayGuard(o.skew, o.max)}, nil
+	return &Cipher{aead: aead, beaconKey: beaconKey, now: o.now, replay: newReplayGuard(o.skew, o.max)}, nil
 }
 
 // SenderID identifies the sending node inside an envelope.

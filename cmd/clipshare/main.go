@@ -126,6 +126,10 @@ func main() {
 	// know where to send clipboard data.
 	server := transport.NewServer(*listenAddr)
 
+	limits := transport.DefaultLimits()
+	limits.OnReject = newRejectLogger(5 * time.Second)
+	server.SetLimits(limits)
+
 	if err := server.Listen(); err != nil {
 		log.Fatalf("failed to start TCP server: %v", err)
 	}

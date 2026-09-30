@@ -282,6 +282,35 @@ messages (loudly). NTP is effectively required.
 
 ---
 
+## 2026-09-30 — M1.6a Hostile-peer limits on the TCP server
+
+**Context (audit):** deadlines existed (5 s read, dial and write), and the length
+prefix was checked before allocation, but: (1) the buffer was then allocated at
+the *declared* size — 10 MiB pinned per idle connection (test reproduced:
+10,493,272 B allocated for 4 B received; fixed separately); (2) unbounded
+goroutine per accepted connection; (3) no per-peer limits, so one host could
+occupy everything; (4) goroutines were not tracked, so `Serve` could return while
+handlers were still running (violates "no goroutine outlives its context").
+**Decision:** `transport.Limits` enforced before any crypto: 32 total
+connections, 4 per source IP, token bucket 5/s (burst 20) per IP, absolute 5 s
+per-frame read deadline (slow-drip defence), configurable max payload. The
+source table is capped at 4096 addresses (idle ones purged after 1 min); when
+truly full it refuses new sources rather than growing. Serve tracks connections,
+closes them on cancel and waits for handlers.
+**Why these numbers:** legitimate use is one short connection per clipboard
+change, from one peer at a time; 4/IP and 5/s cover fan-out and rapid copying
+with large margin. They are engineering defaults, not measurements.
+**Tradeoffs / limits:** limits are per source IP; behind NAT or a shared IP
+all clients share a bucket (irrelevant on a LAN). A single host that opens 4
+idle connections denies *that host's own* peers for ≤5 s but no one else;
+a distributed flood from many LAN addresses can still fill the 32 slots
+(each reaped after 5 s) — an availability, not confidentiality, risk that a
+LAN attacker can already cause by jamming the network. Rejections are logged
+at most once per 5 s with the source address and reason only.
+Every limit is verified by a mutation check (disabling the caps fails the tests).
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

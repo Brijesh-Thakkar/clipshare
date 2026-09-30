@@ -244,8 +244,8 @@ func TestDecryptReturnsAuthenticatedSender(t *testing.T) {
 
 func TestAADDistinguishesFieldBoundaries(t *testing.T) {
 	// Length-prefixing the format prevents ambiguity between fields.
-	a := aad(Version, SenderID{1}, "ab")
-	b := aad(Version, SenderID{1}, "a")
+	a := aad(Version, SenderID{1}, 0, "ab")
+	b := aad(Version, SenderID{1}, 0, "a")
 	if string(a) == string(b) {
 		t.Fatal("distinct headers produced identical AAD")
 	}

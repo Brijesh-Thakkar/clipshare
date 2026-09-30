@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"time"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -64,19 +65,50 @@ const (
 )
 
 // Cipher seals and opens messages. It is safe for concurrent use.
+//
+// Decrypt also enforces replay protection, so a Cipher used to receive
+// carries state (the seen-message cache). Use one Cipher per process.
 type Cipher struct {
-	aead cipher.AEAD
+	aead   cipher.AEAD
+	now    func() time.Time
+	replay *replayGuard
 }
+
+// Option customises a Cipher.
+type Option func(*options)
+
+type options struct {
+	now  func() time.Time
+	skew time.Duration
+	max  int
+}
+
+// WithClock overrides the clock (tests).
+func WithClock(now func() time.Time) Option { return func(o *options) { o.now = now } }
+
+// WithMaxSkew overrides the accepted clock difference between peers.
+func WithMaxSkew(d time.Duration) Option { return func(o *options) { o.skew = d } }
+
+// WithReplayCacheSize overrides the replay cache capacity.
+func WithReplayCacheSize(n int) Option { return func(o *options) { o.max = n } }
 
 // NewCipher derives keys from password with DefaultParams. It is expensive
 // (tens of ms, 64 MiB): call it once at startup.
-func NewCipher(password string) (*Cipher, error) {
-	return NewCipherWithParams(password, DefaultParams)
+func NewCipher(password string, opts ...Option) (*Cipher, error) {
+	return NewCipherWithParams(password, DefaultParams, opts...)
 }
 
 // NewCipherWithParams is NewCipher with explicit Argon2id parameters
 // (tests use cheap ones).
-func NewCipherWithParams(password string, p Params) (*Cipher, error) {
+func NewCipherWithParams(password string, p Params, opts ...Option) (*Cipher, error) {
+	o := options{now: time.Now, skew: DefaultMaxSkew, max: DefaultReplayCacheSize}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if o.skew <= 0 || o.max <= 0 {
+		return nil, errors.New("invalid replay protection settings")
+	}
+
 	if password == "" {
 		return nil, errors.New("password must not be empty")
 	}
@@ -100,7 +132,7 @@ func NewCipherWithParams(password string, p Params) (*Cipher, error) {
 		return nil, fmt.Errorf("init gcm: %w", err)
 	}
 
-	return &Cipher{aead: aead}, nil
+	return &Cipher{aead: aead, now: o.now, replay: newReplayGuard(o.skew, o.max)}, nil
 }
 
 // SenderID identifies the sending node inside an envelope.
@@ -110,22 +142,24 @@ func NewCipherWithParams(password string, p Params) (*Cipher, error) {
 // guarantees it cannot be altered independently of the ciphertext.
 type SenderID [8]byte
 
-const headerLen = 1 + len(SenderID{}) // version + sender
+// headerLen is version + sender + timestamp (unix ms, big endian).
+const headerLen = 1 + len(SenderID{}) + 8
 
-// aad builds the associated data: version || sender || len(format) || format.
+// aad builds the associated data: version || sender || timestamp || len(format) || format.
 // Everything the receiver trusts outside the ciphertext body is covered, so
 // changing any of it makes the GCM tag check fail.
-func aad(version byte, sender SenderID, format string) []byte {
+func aad(version byte, sender SenderID, tsMillis uint64, format string) []byte {
 	out := make([]byte, 0, headerLen+2+len(format))
 	out = append(out, version)
 	out = append(out, sender[:]...)
+	out = binary.BigEndian.AppendUint64(out, tsMillis)
 	out = binary.BigEndian.AppendUint16(out, uint16(len(format)))
 	return append(out, format...)
 }
 
 // Encrypt returns:
 //
-//	[ version (1) ][ sender (8) ][ nonce (12, random) ][ ciphertext ][ tag (16) ]
+//	[ version (1) ][ sender (8) ][ unix-ms timestamp (8) ][ nonce (12, random) ][ ciphertext ][ tag (16) ]
 //
 // format (the clipboard MIME type carried in the frame header) and sender
 // are authenticated as associated data.
@@ -137,13 +171,15 @@ func (c *Cipher) Encrypt(plaintext []byte, sender SenderID, format string) ([]by
 	out := make([]byte, headerLen+nonceLen, headerLen+nonceLen+len(plaintext)+c.aead.Overhead())
 	out[0] = Version
 	copy(out[1:], sender[:])
+	ts := uint64(c.now().UnixMilli())
+	binary.BigEndian.PutUint64(out[1+len(sender):], ts)
 
 	nonce := out[headerLen : headerLen+nonceLen]
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, fmt.Errorf("generate nonce: %w", err)
 	}
 
-	return c.aead.Seal(out, nonce, plaintext, aad(Version, sender, format)), nil
+	return c.aead.Seal(out, nonce, plaintext, aad(Version, sender, ts, format)), nil
 }
 
 // Decrypt authenticates and decrypts a message produced by Encrypt.
@@ -158,12 +194,24 @@ func (c *Cipher) Decrypt(msg []byte, format string) ([]byte, SenderID, error) {
 	if msg[0] != Version {
 		return nil, sender, ErrUnsupportedVersion
 	}
-	copy(sender[:], msg[1:headerLen])
+	copy(sender[:], msg[1:1+len(sender)])
+	tsMillis := binary.BigEndian.Uint64(msg[1+len(sender) : headerLen])
 
 	nonce := msg[headerLen : headerLen+nonceLen]
-	plaintext, err := c.aead.Open(nil, nonce, msg[headerLen+nonceLen:], aad(msg[0], sender, format))
+	plaintext, err := c.aead.Open(nil, nonce, msg[headerLen+nonceLen:], aad(msg[0], sender, tsMillis, format))
 	if err != nil {
 		return nil, SenderID{}, ErrInvalidPassword
 	}
+
+	// Replay checks run only AFTER authentication: the timestamp and nonce
+	// are now known to come from a password holder, and unauthenticated
+	// traffic cannot populate the cache.
+	var key replayKey
+	copy(key[:nonceLen], nonce)
+	copy(key[nonceLen:], sender[:])
+	if err := c.replay.accept(key, time.UnixMilli(int64(tsMillis)), c.now()); err != nil {
+		return nil, SenderID{}, err
+	}
+
 	return plaintext, sender, nil
 }

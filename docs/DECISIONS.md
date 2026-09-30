@@ -245,6 +245,43 @@ A concurrency test (8 senders × 5000 messages) locks in uniqueness.
 
 ---
 
+## 2026-09-30 — M1.5 Replay protection: authenticated timestamp + seen-nonce cache
+
+**Demonstrated first:** `TestReplayedMessageIsRejected` was written against the
+pre-fix code and failed: "VULNERABLE: replayed message was accepted a second
+time". Anyone who recorded one frame could re-send it forever and overwrite the
+victim's clipboard (needs no password, only a packet capture).
+**Options:** (a) per-sender monotonically increasing sequence numbers with a
+sliding window; (b) timestamp window + cache of recently seen (nonce, sender);
+(c) both. **Decision:** (b). **Why:** (a) needs per-sender state that resets on
+restart, so restarts need session ids or persisted counters, and a captured
+frame from a sender's *previous* run replays fine unless a timestamp also
+exists — so (a) needs (b) anyway. (b) needs no counters: peer restarts and
+out-of-order delivery are non-issues by construction. The random nonce already
+is a unique message id, and a timestamp is needed for M3's last-writer-wins.
+**Design:** 8-byte unix-ms timestamp in the envelope, covered by the AAD (a
+tampered timestamp fails the tag). After authentication only, the receiver
+requires |now − ts| ≤ 60 s (`DefaultMaxSkew`) and rejects a (nonce, sender) seen
+within the window. Entries live 2×skew (a message is acceptable for up to that
+long after first acceptance), are purged lazily, and the cache is capped at 4096
+entries. **When full it fails closed** (rejects) instead of evicting, since
+evicting a live entry would reopen a replay hole. Unauthenticated traffic can
+never fill it because the check runs after AEAD verification.
+**Handled:** restarts of the sender (no counters), out-of-order delivery,
+±30 s skew tolerated, ±2 min rejected with an error that says "check clocks",
+tampered timestamps, concurrent duplicate delivery (exactly one accepted, run
+under -race).
+**KNOWN LIMITATION (pinned by a test):** the cache is in memory. After the
+*receiver* restarts, a capture still inside the 60 s window can be replayed once.
+Persisting the cache would close it but adds disk state to a tool that promises
+none; 60 s and one replay of already-old clipboard content was judged acceptable.
+Also: machines whose clocks differ by more than 60 s will refuse each other's
+messages (loudly). NTP is effectively required.
+**Consequences:** envelope grew by 8 bytes: `[0x02][sender 8][ts 8][nonce 12][ct][tag]`.
+`Cipher` is now stateful on the receive side; use one per process.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

@@ -117,6 +117,48 @@ X11-only, so a darwin binary compiles but cannot work).
 
 ---
 
+## 2026-09-30 — GATE A deferred: cross-machine sync is UNVERIFIED
+
+**Context:** The owner has no second machine available. **Decision:** GATE A is
+DEFERRED, not passed. Discovery (UDP broadcast across a real switch/AP, Wi-Fi
+client isolation, firewalls) and the source-IP beacon fix have only been
+exercised on loopback. **Consequences:** `scripts/lan-test.sh` stays ready;
+it MUST be run before any release tag. Every M1 network claim below is
+loopback-verified only.
+
+## 2026-09-30 — M1.0 README security claims corrected first
+
+README said "Zero-Trust" and "Argon2id"; both false. Corrected before any
+crypto work, with a weak-KDF warning, because misleading users is a live harm
+whereas the code fix takes time. (The commit was amended once, immediately
+and before anything was pushed, to catch a missed sentence on line 6; that
+amend is a deviation from the "never amend" rule and is disclosed here.)
+
+## 2026-09-30 — Secret input: `-password-file` (GATE B, decided by owner)
+
+**Context:** `-password` leaks via shell history and `/proc/<pid>/cmdline`.
+**Options considered:** (1) 0600 file with permission+owner check;
+(2) env var (visible via `/proc/<pid>/environ` to same-uid, `systemctl show`,
+inherited by children); (3) stdin prompt only (unusable for a daemon);
+(4) OS keyring / libsecret (needs cgo or a D-Bus dependency, and is absent on
+headless/systemd-without-session setups).
+**Decision:** (1) plus `-` for stdin piping; `-password` kept but loudly
+deprecated. **Why:** works headless, works with systemd `LoadCredential=`
+(which materialises a 0400 file owned by the service user), no new deps.
+**Consequences:** the file check is `fstat` on the opened descriptor (no
+check/use race). Keyring is a possible future option; tradeoff: better UX on
+desktops, but cgo/libsecret dependency and no headless story. A same-uid
+attacker can still read the file; that is inherent and out of scope.
+
+## 2026-09-30 — Tracked: pkg/config is dead code (own milestone after M1)
+
+`main.go` never imports `pkg/config`; README documents `-config`,
+`-log-level`, `-max-payload-size` which do not exist. To be wired up as a
+separate milestone after M1 because it changes the CLI surface. NOT to be
+tangled into security commits.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

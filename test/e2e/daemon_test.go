@@ -437,6 +437,11 @@ type loopbackNode struct {
 
 func startLoopbackNode(t *testing.T, bin, dir, name string, tcp, udp, peerUDP int) *loopbackNode {
 	t.Helper()
+	return startLoopbackNodeEnv(t, bin, dir, name, tcp, udp, peerUDP)
+}
+
+func startLoopbackNodeEnv(t *testing.T, bin, dir, name string, tcp, udp, peerUDP int, extraEnv ...string) *loopbackNode {
+	t.Helper()
 
 	binDir := filepath.Join(dir, name+"-bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -459,6 +464,7 @@ func startLoopbackNode(t *testing.T, bin, dir, name string, tcp, udp, peerUDP in
 		"-password-file", pw, "-interval", "50ms", "-log-level", "debug",
 	)
 	n.cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "DISPLAY=:fake", "FAKE_CLIP_FILE="+n.clipFile)
+	n.cmd.Env = append(n.cmd.Env, extraEnv...)
 	n.cmd.Stdout, n.cmd.Stderr = n.logs, n.logs
 	if err := n.cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -513,5 +519,105 @@ func TestCopyMadeBeforeDiscoveryIsDeliveredWhenAPeerAppears(t *testing.T) {
 	})
 	if strings.Contains(a.logs.String(), token) || strings.Contains(b.logs.String(), token) {
 		t.Fatal("clipboard content appeared in a log")
+	}
+}
+
+// fakeSystemd is a unixgram socket standing in for systemd's $NOTIFY_SOCKET.
+type fakeSystemd struct {
+	path string
+	conn net.PacketConn
+	mu   sync.Mutex
+	msgs []string
+}
+
+func newFakeSystemd(t *testing.T) *fakeSystemd {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "notify")
+	c, err := net.ListenPacket("unixgram", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeSystemd{path: path, conn: c}
+	t.Cleanup(func() { c.Close() })
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, _, err := c.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			f.mu.Lock()
+			f.msgs = append(f.msgs, string(buf[:n]))
+			f.mu.Unlock()
+		}
+	}()
+	return f
+}
+
+func (f *fakeSystemd) has(msg string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range f.msgs {
+		for _, line := range strings.Split(m, "\n") {
+			if line == msg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (f *fakeSystemd) all() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.msgs...)
+}
+
+// With Type=notify systemd waits for READY=1, so it must be sent only once the
+// daemon is genuinely serving (not at process start), and STOPPING=1 on shutdown.
+func TestDaemonSendsReadinessNotifications(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+	sd := newFakeSystemd(t)
+
+	tcp, udp := freeTCPPort(t), freeUDPPort(t)
+	n := startLoopbackNodeEnv(t, bin, dir, "a", tcp, udp, freeUDPPort(t), "NOTIFY_SOCKET="+sd.path)
+
+	eventually(t, "READY=1", 10*time.Second, func() bool { return sd.has("READY=1") })
+
+	// READY must mean "actually accepting connections".
+	c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", tcp), 2*time.Second)
+	if err != nil {
+		t.Fatalf("READY=1 was sent but the daemon is not accepting connections: %v", err)
+	}
+	c.Close()
+
+	if os.Getenv("NOTIFY_SOCKET") != "" {
+		t.Fatal("test environment leaked NOTIFY_SOCKET")
+	}
+
+	_ = n.cmd.Process.Signal(syscall.SIGTERM)
+	eventually(t, "STOPPING=1", 10*time.Second, func() bool { return sd.has("STOPPING=1") })
+}
+
+// A daemon that fails to start must never claim to be ready.
+func TestFailedStartupNeverSendsReady(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+	sd := newFakeSystemd(t)
+
+	cmd := exec.Command(bin) // no password source: exits 78
+	cmd.Env = fakeXclipEnv(t, "NOTIFY_SOCKET="+sd.path, "HOME="+t.TempDir(), "XDG_CONFIG_HOME=")
+	_, _ = cmd.CombinedOutput()
+
+	time.Sleep(200 * time.Millisecond) // let any (wrong) datagram arrive
+	if sd.has("READY=1") {
+		t.Fatalf("a daemon that failed to start sent READY=1: %q", sd.all())
 	}
 }

@@ -194,6 +194,15 @@ systemctl --user import-environment DISPLAY XAUTHORITY WAYLAND_DISPLAY
 systemctl --user restart clipshare
 ```
 
+### Readiness
+
+The unit is `Type=notify`: the daemon tells systemd it is ready (`READY=1`, via the
+standard `sd_notify` protocol, implemented with the standard library only) only after its
+listener, peer discovery and workers are running. So `systemctl start clipshare` returns
+once ClipShare is really serving, `systemctl status` shows `Status: "listening on ..."`,
+and a start that fails (bad config, no `DISPLAY`, port in use) is reported as a failed start
+instead of "started". Outside systemd the daemon behaves exactly as before.
+
 ### Failure behaviour
 
 - The service restarts after a crash or kill (`Restart=on-failure`, 5 s delay, at most 5
@@ -230,7 +239,8 @@ disables core dumps. Honest caveats, all verified by `deployments/systemd/system
 The parts that need a real login session cannot be automated safely. After installing:
 
 1. **Start/stop/restart:** `systemctl --user stop clipshare` then `start`, then `restart`;
-   `is-active` should report `inactive` then `active` each time.
+   `is-active` should report `inactive` then `active` each time, and `start` should return
+   only after the daemon is serving (`status` shows `Status: "listening on ..."`).
 2. **Crash recovery:** `systemctl --user kill -s KILL clipshare`; within about 5 seconds
    `systemctl --user status clipshare` shows a new main PID and `active (running)`.
 3. **Logout/login persistence:** confirm `systemctl --user is-enabled clipshare` says
@@ -376,6 +386,7 @@ clipshare/
 │   ├── crypto/                 # Argon2id + HKDF, AES-256-GCM, replay protection, beacon HMAC
 │   ├── discovery/              # authenticated UDP peer discovery registry and beaconing
 │   ├── protocol/               # length-prefixed frame format
+│   ├── sdnotify/               # systemd readiness notifications (stdlib only)
 │   ├── secret/                 # loads the password from a protected file or stdin
 │   ├── sync/                   # De-duplication and state synchronization engine
 │   └── transport/              # TCP client/server with connection limits

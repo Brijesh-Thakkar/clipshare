@@ -17,6 +17,7 @@ import (
 	"github.com/Brijesh-Thakkar/clipshare/pkg/config"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/sdnotify"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/secret"
 	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/transport"
@@ -35,6 +36,10 @@ func main() {
 
 	cfg := opts.cfg
 	setupLogging(cfg.LogLevel, os.Stderr, underJournald(os.Getenv))
+
+	// Read (and remove from the environment) $NOTIFY_SOCKET before anything
+	// spawns a child process; a no-op unless started by systemd Type=notify.
+	notifier := sdnotify.New()
 
 	if err := checkClipboardPrereqs(os.Getenv, exec.LookPath); err != nil {
 		fatalConfig("%v", err)
@@ -207,6 +212,17 @@ func main() {
 		errCh <- err
 	}()
 
+	// Everything is now listening and running: tell systemd (Type=notify) that
+	// startup is complete. Not sent earlier, so a failed start never claims
+	// readiness, and `systemctl start` returns only once we are really serving.
+	notify := func(what string, err error) {
+		if err != nil {
+			slog.Warn("could not notify systemd", "what", what, "err", err)
+		}
+	}
+	notify("status", notifier.Status("listening on "+server.Addr().String()))
+	notify("ready", notifier.Ready())
+
 	// Wait until either:
 	//
 	//   1. The user sends Ctrl+C/SIGTERM.
@@ -225,6 +241,8 @@ func main() {
 
 		cancel()
 	}
+
+	notify("stopping", notifier.Stopping())
 
 	// Make sure all components see cancellation.
 	cancel()

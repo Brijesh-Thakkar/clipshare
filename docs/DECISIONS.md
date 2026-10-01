@@ -894,6 +894,37 @@ peer appears", which is unbounded in staleness.
 
 ---
 
+## 2026-10-01 — M2.5.4 sd_notify readiness, stdlib only (`Type=notify`)
+
+**Why:** with `Type=exec` systemd considers the service started as soon as the process has exec'd.
+`systemctl start` therefore returned before the daemon was listening, and a failure a moment later
+(bad config, port in use) was reported as a successful start followed by a failure.
+**Dependency decision:** the protocol is "write `READY=1` as one datagram to the unix socket named by
+`$NOTIFY_SOCKET`". That is ~40 lines on `net.DialUnix("unixgram")`, so no library
+(`coreos/go-systemd`) was added; the rule was to prefer zero new dependencies.
+**Design points (each tested):**
+- READY is sent only after the TCP listener, discovery and the worker goroutines are running, and a
+  daemon that fails to start never sends it (process test; a mutant that sent READY first fails it).
+  A test also checks the port accepts connections immediately after READY.
+- `STOPPING=1` on shutdown and a `STATUS=` line ("listening on ...") shown by `systemctl status`.
+- `NOTIFY_SOCKET` is read **and removed from the environment** at startup, as `sd_notify(unset_environment)`
+  does, before any child (xclip) is spawned, so children cannot spoof state changes.
+- Only absolute-path and abstract (`@name`) sockets are accepted; other transports (vsock) are ignored
+  rather than guessed at. Status text has newlines stripped, because a newline begins a new assignment
+  in the protocol and unsanitised text could otherwise smuggle in `READY=1`.
+- Notification failures are a warning, never fatal; outside systemd everything is a no-op, so running the
+  binary by hand is unchanged.
+**Unit:** `Type=notify`, `TimeoutStartSec=30` (no READY in 30 s means something is wrong; stop and let
+`Restart=` decide). `NotifyAccess` keeps its default (main process only).
+**Verified against real systemd (36 checks now):** unit is `Type=notify`; the port accepts connections the
+instant `systemctl start` returns; `status` shows the line; a bad-config start and a missing-credential start
+make `systemctl start` itself FAIL (previously it "succeeded"); restart-on-kill and no-restart-loop behaviour
+are unchanged (exit 78 before READY is still a main-process exit, so `RestartPreventExitStatus` applies).
+**Not done:** a watchdog (`WATCHDOG=1`) — nothing here is likely to hang undetected, and it would need a
+liveness definition worth testing; and `STATUS=` is not refreshed with the peer count.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a
@@ -908,6 +939,6 @@ peer appears", which is unbounded in staleness.
 - `sendBeacon` re-resolves the broadcast address every 3s and ignores errors;
   a broken `-bcast` value fails silently.
 - ~~Duplicate sends after a peer restarts~~ — fixed in M2.5.3.
-- **No sd_notify.** The unit uses `Type=exec`; `systemctl start` returns once the process has exec'd, not once it is listening. Implementing `READY=1` is a few lines and would let dependants wait properly.
+- ~~No sd_notify~~ — done in M2.5.4.
 - ~~Copies made before first discovery are silently lost~~ — fixed in M2.5.2.
 - `transport.Server` handler does not receive the remote address, so "Received/rejected" logs cannot name the peer.

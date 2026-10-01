@@ -155,6 +155,13 @@ sleep 1
 if [ "$(ucmd is-active "$UNIT_NAME.service")" = active ]; then pass "service is active"; else fail "service is not active"; ucmd status "$UNIT_NAME" --no-pager -l | tail -15; exit 1; fi
 MAINPID="$(ucmd show -p MainPID --value "$UNIT_NAME.service")"
 
+log "== readiness (Type=notify / sd_notify) =="
+[ "$(ucmd show -p Type --value "$UNIT_NAME.service")" = notify ] && pass "unit is Type=notify" || fail "unit is not Type=notify"
+# `systemctl start` returned, so READY=1 was received. It must mean the daemon is ALREADY serving:
+# connect immediately, with no waiting.
+if (exec 3<>"/dev/tcp/127.0.0.1/${SVC_TCP}") 2>/dev/null; then pass "port ${SVC_TCP} accepts connections the moment 'start' returns"; else fail "start returned but the daemon is not listening yet"; fi
+if ucmd show -p StatusText --value "$UNIT_NAME.service" | grep -q 'listening on'; then pass "systemctl status shows the daemon's status line ($(ucmd show -p StatusText --value "$UNIT_NAME.service"))"; else fail "no status line from the daemon"; fi
+
 log "== sandbox is really applied (not just accepted) =="
 if grep -q '^NoNewPrivs:[[:space:]]*1' "/proc/$MAINPID/status"; then pass "NoNewPrivs=1 on the daemon process"; else fail "NoNewPrivs not set"; fi
 if grep -q '^Seccomp:[[:space:]]*2' "/proc/$MAINPID/status"; then pass "seccomp filter active"; else fail "no seccomp filter"; fi
@@ -232,7 +239,7 @@ if [ -n "$newpid" ] && [ "$newpid" != 0 ] && [ "$newpid" != "$OLDPID" ]; then pa
 
 log "== configuration errors are NOT restart-looped =="
 for variant in badconfig nocred; do
-  ucmd start "$UNIT_NAME-$variant.service" >/dev/null 2>&1
+  if ucmd start "$UNIT_NAME-$variant.service" >/dev/null 2>&1; then fail "$variant: 'systemctl start' reported success for a daemon that never became ready"; else pass "$variant: 'systemctl start' reports the failed start (never became ready)"; fi
   sleep 9    # longer than RestartSec=5: a restart loop would have shown by now
   st="$(ucmd show -p ActiveState --value "$UNIT_NAME-$variant.service")"
   nr="$(ucmd show -p NRestarts --value "$UNIT_NAME-$variant.service")"

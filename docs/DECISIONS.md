@@ -606,6 +606,83 @@ sleeps — they hide the race without removing it. Done when: 500 consecutive
 
 ---
 
+## 2026-10-01 — Network-namespace harness (`scripts/netns-test.sh`): partial substitute for GATE A
+
+**Context:** GATE A (two real machines) is deferred indefinitely: no second machine.
+The riskiest never-exercised change is the beacon source-IP discovery fix. Loopback
+cannot test it at all: every address is the same host, which is exactly why the
+original ":9090 dials itself" bug survived the e2e suite.
+**Options:** (a) `ip netns` with veth + bridge (chosen); (b) bridged Docker
+containers; (c) VMs. **Is netns a good fit?** Yes for the product question, with one
+practical caveat: it needs root. That is fine for the maintainer (`sudo`), but it
+meant *I* could not run it directly in the dev sandbox (no passwordless sudo,
+AppArmor blocks unprivileged user namespaces, no internet to pull an image with a
+full `iproute2`). Rather than ship an untested script, I ran it inside a throwaway
+`docker run --privileged --network none` container chrooted into an Ubuntu Core
+userland (real `ip`, `bash`, coreutils). That made the *container's* network
+namespace the only thing touched; the host showed 0 namespaces and an unchanged link
+count before and after. Bridged containers (b) would also have worked without sudo
+for docker-group users and remain the next-best option if netns ever becomes a poor
+fit, but they need an image pull and give less control over addressing.
+**Topology:** three namespaces — two nodes (10.77.0.1, 10.77.0.2) and a "switch"
+with a Linux bridge — joined by veth pairs created *inside* the switch namespace, so
+no device is ever created in the host's namespace. Each node has a default route, as on
+a real LAN (without one the kernel refuses to send to 255.255.255.255).
+**Scenarios (both directions each):** (1) default limited broadcast
+255.255.255.255:9999; (2) subnet-directed broadcast 10.77.0.255:9999 (the documented
+fallback); each also asserts: the peer each node *dials* is the other node's real IP
+(`peer=10.77.0.2:9090` / `10.77.0.1:9090`) and never a wildcard or loopback; no WARN or
+ERROR lines; and a 1 MiB item arrives with a matching sha256 over real TCP.
+**Negative control (`--negative-control`):** builds the commit *before* the discovery
+fix and requires the harness to FAIL on it, and for the right reason (the pre-fix
+daemon sent to the advertised wildcard `:9090`, i.e. itself). A green harness that
+cannot go red proves nothing; this shows it can. Observed: pre-fix build never
+synced and logged the `to :9090` sends.
+**Teardown:** an EXIT trap kills the daemons, deletes all three namespaces (which
+destroys the veths and bridge) and the temp dir; verified after normal completion,
+a mid-run SIGTERM, and a failure before the topology exists (0 namespaces, 0
+daemons, 0 temp dirs left). SIGKILL cannot be trapped; `netns-test.sh cleanup`
+removes leftovers by name prefix (verified: removed 3 namespaces and their daemons).
+**Observation worth keeping:** a clipboard change made *before* a node has
+discovered any peer is dropped, not queued (the watcher records its hash, finds no
+peers and returns). The harness therefore writes fresh values until one arrives.
+Real users who copy within the first second or so of startup will lose that copy.
+Not fixed here; see Deferred findings.
+
+### What this DOES prove
+- Real IP addressing between two separate network stacks, and that discovery resolves
+  each peer to the other node's actual address (the source-IP fix), including via a
+  different broadcast destination.
+- UDP broadcast crossing real (virtual) interfaces and a bridge, with distinct source IPs.
+- TCP delivery between distinct addresses in both directions, including a 1 MiB item,
+  with the current crypto, config loading, authenticated beacons and replay checks all
+  active (the whole M1 + config stack, run as the real binary).
+- That the harness detects the original bug (negative control).
+
+### What this does NOT prove (GATE A is still required)
+- Wi-Fi client/AP isolation, real router or access-point broadcast handling, consumer
+  firewalls (ufw/firewalld/router rules), NAT, VLANs, packet loss, jitter or MTU limits.
+- Cross-OS or cross-architecture interop, or behaviour with a real X11/Wayland
+  clipboard (a fake `xclip` backed by files is used).
+- Real clock skew between machines (both namespaces share the host clock).
+- Anything about the systemd service (M2).
+**Do not mistake a green netns run for having passed GATE A.** `scripts/lan-test.sh`
+on two real machines remains required before any release tag; the script's own
+output says so.
+
+**CI:** added as a separate job (`netns-integration`). GitHub's `ubuntu-latest` has
+passwordless sudo and a kernel with network namespaces and bridge support, so it
+*should* run, but this could not be verified from the dev sandbox, so the job is
+`continue-on-error: true` until it has gone green once; then remove that line. It
+builds the pre-fix control binary as the normal user and passes it via `OLD_BIN`
+(root's Go cache is empty). Local run: `sudo ./scripts/netns-test.sh --negative-control`
+(build `bin/clipshare` first with `CGO_ENABLED=0` as your own user). A privileged
+container with `iproute2`, `bash` and coreutils should also work
+(`docker run --rm --privileged --network none -v "$PWD":/src -w /src IMAGE ...`) but
+was NOT verified with a stock image.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a
@@ -620,4 +697,5 @@ sleeps — they hide the race without removing it. Done when: 500 consecutive
   makes a broken xclip invisible to the user.
 - `sendBeacon` re-resolves the broadcast address every 3s and ignores errors;
   a broken `-bcast` value fails silently.
+- **Copies made before first discovery are silently lost.** The watcher records the clipboard hash, finds zero peers and drops the item; it is never retried when a peer appears. Surfaced by the netns harness. Fix options: keep the latest unsent item and flush on first peer, or log a debug line when dropping.
 - `transport.Server` handler does not receive the remote address, so "Received/rejected" logs cannot name the peer.

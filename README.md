@@ -1,6 +1,6 @@
 # ClipShare
 
-[![Go Version](https://img.shields.io/badge/Go-1.24-00ADD8?style=flat&logo=go)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.25-00ADD8?style=flat&logo=go)](https://golang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 **ClipShare** is a peer-to-peer clipboard synchronization daemon for local networks (LAN). It discovers peers via UDP broadcast and sends clipboard payloads over TCP, encrypted with a pre-shared password (see the security notice below).
@@ -12,8 +12,8 @@
 - **Shared-password encryption**: clipboard payloads are encrypted with **AES-256-GCM** using a key derived from a pre-shared password, so plaintext does not cross the network. See the security notice below for what this does and does not protect.
 - **Zero-Configuration Discovery**: Automatic peer discovery using local UDP broadcasting. Nodes dynamically enter and exit the peer registry without a centralized server.
 - **Deduplication Engine**: Built-in state engine to eliminate sync loops and redundant network writes.
-- **Flexible Configuration**: Cascading configuration hierarchy supporting defaults, YAML configuration files, and CLI flags.
-- **Boundary Protections**: Strict maximum payload size bounds to prevent memory exhaustion attacks.
+- **Flexible Configuration**: Defaults, an optional YAML file, and CLI flags, in that order of precedence. The password is never read from the YAML file.
+- **Boundary Protections**: Bounded frame size, connection counts and peer table to limit what a hostile LAN host can consume.
 
 ---
 
@@ -104,7 +104,7 @@ sudo pacman -S xclip
 
 ## Building from Source
 
-Ensure you have **Go 1.24+** installed.
+Ensure you have **Go 1.25+** installed.
 
 ```bash
 # Clone repository
@@ -125,44 +125,61 @@ Run ClipShare on two or more devices connected to the same local network using a
 ./bin/clipshare -listen :9090 -password-file ~/.config/clipshare/password
 ```
 
-Once launched, copy text on Device A, and it will automatically decrypt and apply to Device B's clipboard within milliseconds.
+Once launched, copy text on Device A and it is decrypted and applied to Device B's clipboard. Changes are detected by polling, so the delay is up to one `-interval` (500ms by default) plus network time. `-listen` defaults to `:9090`, so it can be omitted.
 
 ---
 
 ## Configuration
 
-ClipShare follows a 3-layer configuration hierarchy:
+Settings are resolved in this order, later layers overriding earlier ones:
 
-**Defaults → YAML File → CLI Flags**
+**built-in defaults → YAML config file → command-line flags**
 
-### CLI Flags
+A flag overrides the file only if you actually pass it; a flag you leave out
+never overwrites a value from the file. Invalid values (bad address, port outside
+1-65535, interval under 50 ms, unknown log level...) make ClipShare exit at
+startup with a message; nothing is half-applied. Run `clipshare -h` for the
+authoritative flag list.
 
-| Flag                | Default                | Description                                          |
-| ------------------- | ---------------------- | ---------------------------------------------------- |
-| `-listen`           | `:9090`                | TCP server address for receiving clipboard items     |
-| `-bcast`            | `255.255.255.255:9091` | UDP broadcast destination for peer discovery         |
-| `-bcast-listen`     | `:9091`                | UDP port to listen on for peer discovery beacons     |
-| `-interval`         | `250ms`                | Local clipboard polling interval                     |
-| `-max-payload-size` | `10485760` (10MB)      | Maximum allowed clipboard item size in bytes         |
-| `-log-level`        | `info`                 | Logging verbosity (`debug`, `info`, `warn`, `error`) |
-| `-config`           | *None*                 | Path to optional YAML configuration file             |
-| `-password-file`    | *None*                 | **Required (or `-password`).** File holding the shared password (mode 0600); `-` reads stdin |
-| `-password`         | *None*                 | **Deprecated, insecure** (visible in `ps`/history). Use `-password-file` |
+### CLI flags
 
-### YAML Configuration File
+| Flag | YAML key | Default | Description |
+| --- | --- | --- | --- |
+| `-listen` | `listen_addr` | `:9090` | TCP address to receive clipboard items on (`host:port`, port 1-65535) |
+| `-bcast` | `bcast_addr` | `255.255.255.255:9999` | UDP broadcast destination for discovery (IPv4 `ip:port`; use your subnet's broadcast address, e.g. `192.168.1.255:9999`, if the limited broadcast is blocked) |
+| `-bcast-listen` | `bcast_listen` | `:9999` | UDP address to listen on for discovery beacons (all peers must use the same port) |
+| `-interval` | `poll_interval` | `500ms` | How often the local clipboard is checked (50ms to 1h) |
+| `-max-payload-size` | `max_payload_size` | `10481664` | Largest clipboard item, in bytes, that is sent or accepted (1 to 10481664: the wire format's 10 MiB frame limit less headroom) |
+| `-log-level` | `log_level` | `info` | `debug`, `info`, `warn` or `error` |
+| `-config` | n/a | see below | Path to a YAML config file |
+| `-password-file` | **not allowed in YAML** | none | **A password source is required.** File holding the shared password (mode 0600, owned by you); `-` reads stdin |
+| `-password` | **not allowed in YAML** | none | **Deprecated and insecure** (visible in `ps` and shell history). Use `-password-file` |
 
-Create a YAML file such as `config.yaml`:
+### Config file
+
+If `-config` is not given, ClipShare reads `$XDG_CONFIG_HOME/clipshare/config.yaml`
+(when `XDG_CONFIG_HOME` is an absolute path) or `~/.config/clipshare/config.yaml`.
+If that default file does not exist, ClipShare simply runs on defaults. If you pass
+`-config` and the file is missing, that is an error.
 
 ```yaml
-listen: "0.0.0.0:9090"
-bcast: "192.168.1.255:9091"
-bcast_listen: ":9091"
-interval: 250ms
-max_payload_size: 10485760
+# ~/.config/clipshare/config.yaml  (every key is optional)
+listen_addr: "0.0.0.0:9090"
+bcast_addr: "192.168.1.255:9999"
+bcast_listen: ":9999"
+poll_interval: 250ms
+max_payload_size: 1048576
 log_level: debug
 ```
 
-Run with the configuration file:
+Rules worth knowing:
+
+- **Unknown keys are an error** (so a typo like `bcast_adr` cannot silently leave a
+  setting at its default). The file must be a single YAML mapping, at most 64 KiB,
+  a regular file, and not world-writable.
+- **The password can never be put in the file.** A `password` (or `passphrase`,
+  `secret`, `key`, `psk`) key is rejected with an error. Supply it with
+  `-password-file`.
 
 ```bash
 ./bin/clipshare -config config.yaml -password-file ~/.config/clipshare/password
@@ -197,15 +214,20 @@ clipshare/
 │       └── go.yml             # GitHub Actions CI pipeline
 ├── cmd/
 │   └── clipshare/             # Daemon entry point (main.go)
+├── docs/                       # DECISIONS.md (engineering log), THREAT_MODEL.md
 ├── pkg/
-│   ├── clipboard/             # OS clipboard abstractions
-│   ├── config/                 # YAML/CLI cascading configuration loader
-│   ├── crypto/                 # AES-256-GCM encryption package
-│   ├── discovery/              # UDP peer discovery registry and beaconing
+│   ├── clipboard/             # OS clipboard abstractions (X11 via xclip, text only)
+│   ├── config/                 # defaults -> YAML -> flags configuration loader
+│   ├── crypto/                 # Argon2id + HKDF, AES-256-GCM, replay protection, beacon HMAC
+│   ├── discovery/              # authenticated UDP peer discovery registry and beaconing
+│   ├── protocol/               # length-prefixed frame format
+│   ├── secret/                 # loads the password from a protected file or stdin
 │   ├── sync/                   # De-duplication and state synchronization engine
-│   └── transport/              # Length-prefixed TCP streaming client/server
+│   └── transport/              # TCP client/server with connection limits
+├── scripts/                    # lan-test.sh: two-machine smoke test
+├── SECURITY.md
 └── test/
-    └── e2e/                    # End-to-end multi-node integration test suite
+    └── e2e/                    # Multi-node tests and a real-daemon hostile-input test
 ```
 
 ---

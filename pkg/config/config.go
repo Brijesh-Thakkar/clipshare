@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 	"gopkg.in/yaml.v3"
 )
 
@@ -21,7 +22,17 @@ const (
 	MaxPollInterval = 1 * time.Hour
 
 	MinPayloadSize int64 = 1
-	MaxPayloadSize int64 = 64 * 1024 * 1024 // 64 MiB
+
+	// WireHeadroom is reserved on top of the clipboard content for the
+	// frame header and the encryption envelope (about 46 bytes today), with
+	// slack for the header to grow in M3.
+	WireHeadroom int64 = 4096
+
+	// MaxPayloadSize is the largest configurable clipboard content size.
+	// It is bounded by the wire protocol's frame ceiling, so a maximum-size
+	// clipboard item still fits in one frame after encryption. Larger values
+	// would be accepted by validation but could never be sent.
+	MaxPayloadSize int64 = protocol.MaxPayloadSize - WireHeadroom
 )
 
 // Config holds all non-secret runtime configuration parameters for ClipShare.
@@ -56,11 +67,14 @@ type CLIFlags struct {
 // DefaultConfig returns a Config populated with secure, sensible defaults.
 func DefaultConfig() Config {
 	return Config{
-		ListenAddr:     ":9090",
-		BcastAddr:      "255.255.255.255:9999",
-		BcastListen:    ":9999",
-		PollInterval:   500 * time.Millisecond,
-		MaxPayloadSize: 1024 * 1024,
+		ListenAddr:   ":9090",
+		BcastAddr:    "255.255.255.255:9999",
+		BcastListen:  ":9999",
+		PollInterval: 500 * time.Millisecond,
+		// Matches the effective limit of earlier versions (the 10 MiB wire
+		// ceiling less headroom), so upgrading does not silently start
+		// dropping clipboard items that used to sync.
+		MaxPayloadSize: MaxPayloadSize,
 		LogLevel:       "info",
 	}
 }
@@ -161,7 +175,7 @@ func (c *Config) Validate() error {
 
 	if c.MaxPayloadSize > MaxPayloadSize {
 		return fmt.Errorf(
-			"max_payload_size must not exceed %d bytes (64 MiB)",
+			"max_payload_size must not exceed %d bytes (the wire protocol's 10 MiB frame limit less headroom)",
 			MaxPayloadSize,
 		)
 	}

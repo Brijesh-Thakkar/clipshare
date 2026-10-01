@@ -1,6 +1,7 @@
 package config
 
 import (
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 	"os"
 	"path/filepath"
 	"strings"
@@ -231,5 +232,15 @@ func TestConfigPathMustBeRegularFile(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := Load(CLIFlags{ConfigPath: &dir}); err == nil {
 		t.Fatal("a directory was accepted as a config file")
+	}
+}
+
+func TestMaxPayloadFitsInsideWireCeiling(t *testing.T) {
+	if MaxPayloadSize+WireHeadroom > protocol.MaxPayloadSize {
+		t.Fatalf("configurable maximum %d + headroom %d exceeds the wire ceiling %d",
+			MaxPayloadSize, WireHeadroom, protocol.MaxPayloadSize)
+	}
+	if DefaultConfig().MaxPayloadSize != MaxPayloadSize {
+		t.Fatal("default should preserve the effective limit of earlier versions")
 	}
 }

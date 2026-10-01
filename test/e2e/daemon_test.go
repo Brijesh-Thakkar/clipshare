@@ -103,10 +103,7 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bin := filepath.Join(dir, "clipshare")
-	if out, err := exec.Command("go", "build", "-o", bin, "../../cmd/clipshare").CombinedOutput(); err != nil {
-		t.Fatalf("build daemon: %v\n%s", err, out)
-	}
+	bin := buildDaemon(t, dir)
 
 	tcpPort, udpPort := freeTCPPort(t), freeUDPPort(t)
 	tcpAddr := fmt.Sprintf("127.0.0.1:%d", tcpPort)
@@ -279,5 +276,36 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	}
 	if !strings.Contains(out, "rejected") {
 		t.Errorf("rejections were not logged:\n%s", out)
+	}
+}
+
+func buildDaemon(t *testing.T, dir string) string {
+	t.Helper()
+	bin := filepath.Join(dir, "clipshare")
+	if out, err := exec.Command("go", "build", "-o", bin, "../../cmd/clipshare").CombinedOutput(); err != nil {
+		t.Fatalf("build daemon: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// A daemon that refuses to start must say why at EVERY log level. (Regression:
+// routing the std logger through slog at INFO made `-log-level warn|error`
+// swallow fatal startup errors, leaving a silent exit status 1.)
+func TestFatalStartupErrorsAreVisibleAtEveryLogLevel(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	bin := buildDaemon(t, t.TempDir())
+
+	for _, level := range []string{"debug", "info", "warn", "error"} {
+		cmd := exec.Command(bin, "-log-level", level) // no password source
+		cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "XDG_CONFIG_HOME=")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("level %s: daemon started without a password", level)
+		}
+		if !strings.Contains(string(out), "password is required") {
+			t.Errorf("level %s: fatal error not shown; output %q", level, out)
+		}
 	}
 }

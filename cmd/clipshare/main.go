@@ -29,7 +29,7 @@ func main() {
 			os.Exit(0)
 		}
 		// flag already printed its own message for parse errors.
-		log.Fatalf("clipshare: %v", err)
+		fatalf("clipshare: %v", err)
 	}
 
 	cfg := opts.cfg
@@ -37,14 +37,14 @@ func main() {
 
 	pw, err := resolvePassword(opts.password, opts.passwordFile, secret.NewLoader(), os.Stderr)
 	if err != nil {
-		log.Fatal(err)
+		fatalf("%v", err)
 	}
 
 	// Derive keys ONCE. Argon2id is deliberately expensive (tens of ms,
 	// 64 MiB) and must never run per message.
 	cph, err := clipcrypto.NewCipher(pw)
 	if err != nil {
-		log.Fatalf("failed to derive encryption key: %v", err)
+		fatalf("failed to derive encryption key: %v", err)
 	}
 
 	// Create a context that is cancelled when the process receives
@@ -68,7 +68,7 @@ func main() {
 	nodeIDBytes := make([]byte, 8)
 
 	if _, err := rand.Read(nodeIDBytes); err != nil {
-		log.Fatalf("failed to generate node ID: %v", err)
+		fatalf("failed to generate node ID: %v", err)
 	}
 
 	nodeID := hex.EncodeToString(nodeIDBytes)
@@ -101,7 +101,7 @@ func main() {
 	server.SetLimits(limits)
 
 	if err := server.Listen(); err != nil {
-		log.Fatalf("failed to start TCP server: %v", err)
+		fatalf("failed to start TCP server: %v", err)
 	}
 
 	log.Printf("clipshare listening on %s", server.Addr())
@@ -121,7 +121,7 @@ func main() {
 	registry.SetAuthenticator(cph.BeaconAuth())
 
 	if err := registry.Start(ctx); err != nil {
-		log.Fatalf("failed to start peer discovery: %v", err)
+		fatalf("failed to start peer discovery: %v", err)
 	}
 
 	log.Printf(

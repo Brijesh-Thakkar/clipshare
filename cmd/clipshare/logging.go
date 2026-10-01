@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
+	"os"
 )
 
 // setupLogging installs a leveled slog handler as the process default.
@@ -27,4 +29,15 @@ func setupLogging(level string, w io.Writer) {
 	}
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: lvl})))
+}
+
+// fatalf logs at ERROR and exits with status 1.
+//
+// log.Fatalf must not be used after setupLogging: the standard logger is
+// routed through slog at INFO, so with -log-level warn or error a fatal
+// startup message would be filtered out and the daemon would exit silently.
+// ERROR is never filtered.
+func fatalf(format string, args ...any) {
+	slog.Error(fmt.Sprintf(format, args...))
+	os.Exit(1)
 }

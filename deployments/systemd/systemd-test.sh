@@ -69,6 +69,31 @@ TMP="$(mktemp -d)"; chmod 700 "$TMP"
 mkdir -p "$UNIT_DIR" "$TMP/fakebin"
 printf '%s\n' "$PASSWORD" > "$TMP/password"; chmod 600 "$TMP/password"
 
+# ---- clipboard guard: no process started by this script can touch a REAL clipboard ----------
+# Every xclip reachable from the daemons under test (and from this script) is this shim, which
+# refuses to run unless DISPLAY is the private Xvfb display. It is enforced structurally (PATH is
+# pinned for the service and the emulated daemon), not by remembering to set DISPLAY.
+REAL_XCLIP="$(command -v xclip)"
+mkdir -p "$TMP/guardbin"
+cat > "$TMP/guardbin/xclip" <<GUARD_EOF
+#!/bin/sh
+if [ "\${DISPLAY:-}" != "${DISP}" ]; then
+  echo "xclip guard: refusing to touch DISPLAY=\${DISPLAY:-<unset>}; only ${DISP} (the private test display) is allowed" >&2
+  exit 99
+fi
+exec "${REAL_XCLIP}" "\$@"
+GUARD_EOF
+chmod +x "$TMP/guardbin/xclip"
+XCLIP="$TMP/guardbin/xclip"
+GUARDED_PATH="$TMP/guardbin:/usr/local/bin:/usr/bin:/bin"
+
+# The guard itself must work: it must refuse every display but the private one.
+for bad in "${DISPLAY:-:0}" ":0" ":1" ""; do
+  if DISPLAY="$bad" "$XCLIP" -selection clipboard -o >/dev/null 2>&1; then
+    echo "SELF-TEST FAILED: the xclip guard allowed DISPLAY='$bad'" >&2; exit 2
+  fi
+done
+
 # ---- private X server ---------------------------------------------------------
 Xvfb "$DISP" -nolisten tcp -screen 0 640x480x8 >"$TMP/xvfb.log" 2>&1 &
 XVFB_PID=$!
@@ -80,7 +105,7 @@ make_unit() { # <name> <exec-flags> <credential-path>
   local name="$1" flags="$2" cred="$3"
   sed -e "s|^LoadCredential=.*|LoadCredential=password:${cred}|" \
       -e "s|^ExecStart=.*|ExecStart=${BIN} -password-file %d/password ${flags}|" \
-      -e "s|^\[Service\]|[Service]\nEnvironment=DISPLAY=${DISP}\nUnsetEnvironment=XAUTHORITY WAYLAND_DISPLAY|" \
+      -e "s|^\[Service\]|[Service]\nEnvironment=DISPLAY=${DISP}\nEnvironment=PATH=${GUARDED_PATH}\nUnsetEnvironment=XAUTHORITY WAYLAND_DISPLAY|" \
       -e '/^\[Install\]/,$d' \
       "$SHIPPED" > "$UNIT_DIR/$name.service"
 }
@@ -110,13 +135,13 @@ exchange_both_ways() { # <label>
     tok="${TOKEN_PREFIX}-p2s-${label}-$i"
     printf '%s' "$tok" > "$TMP/peer-clip.new" && mv "$TMP/peer-clip.new" "$TMP/peer-clip"
     sleep 1
-    if [ "$(DISPLAY=$DISP xclip -selection clipboard -o 2>/dev/null)" = "$tok" ]; then ok=1; break; fi
+    if [ "$(DISPLAY=$DISP "$XCLIP" -selection clipboard -o 2>/dev/null)" = "$tok" ]; then ok=1; break; fi
   done
   [ $ok = 1 ] && pass "$label: peer -> daemon -> X clipboard (attempt $i)" || fail "$label: peer -> daemon never reached the X clipboard"
   ok=0
   for i in $(seq 1 $tries); do                    # X clipboard -> daemon -> peer
     tok="${TOKEN_PREFIX}-s2p-${label}-$i"
-    printf '%s' "$tok" | DISPLAY=$DISP xclip -selection clipboard -i
+    printf '%s' "$tok" | DISPLAY=$DISP "$XCLIP" -selection clipboard -i
     sleep 1
     if [ "$(cat "$TMP/peer-clip" 2>/dev/null)" = "$tok" ]; then ok=1; break; fi
   done
@@ -162,6 +187,7 @@ for prop in ProtectSystem=strict ProtectHome=read-only MemoryDenyWriteExecute=ye
 done
 
 # Safety: the daemon under test must talk to the PRIVATE X server, never the real desktop.
+if tr '\0' '\n' < "/proc/$MAINPID/environ" | grep -qx "PATH=$GUARDED_PATH"; then pass "service PATH is pinned to the clipboard guard"; else fail "service PATH is not pinned to the guard"; fi
 if tr '\0' '\n' < "/proc/$MAINPID/environ" | grep -qx "DISPLAY=$DISP"; then pass "service uses the private X display $DISP (your real clipboard is untouched)"; else fail "service is NOT using $DISP"; fi
 
 log "== the password never leaks =="
@@ -226,7 +252,7 @@ if [ "$MOUNTNS_EFFECTIVE" = 0 ]; then
     # DISPLAY must point at the PRIVATE Xvfb: inheriting the caller's real DISPLAY would
     # make the daemon read and overwrite the real desktop clipboard.
     bwrap --die-with-parent --unshare-pid --ro-bind / / --dev-bind /dev /dev --proc /proc \
-      env -u XAUTHORITY -u WAYLAND_DISPLAY "DISPLAY=$DISP" "$BIN" -password-file "$TMP/password" -listen "127.0.0.1:${SVC_TCP}" -bcast-listen "127.0.0.1:${SVC_UDP}" \
+      env -u XAUTHORITY -u WAYLAND_DISPLAY "DISPLAY=$DISP" "PATH=$GUARDED_PATH" "$BIN" -password-file "$TMP/password" -listen "127.0.0.1:${SVC_TCP}" -bcast-listen "127.0.0.1:${SVC_UDP}" \
       -bcast "127.0.0.1:${PEER_UDP}" -log-level debug >"$TMP/bw.log" 2>&1 &
     BWPID=$!
     sleep 1

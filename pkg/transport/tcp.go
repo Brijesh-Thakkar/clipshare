@@ -166,6 +166,9 @@ func (s *Server) handleConnection(
 
 	item, err := protocol.ReadFrameLimit(conn, s.limits.MaxPayload)
 	if err != nil {
+		if s.limits.OnFrameError != nil {
+			s.limits.OnFrameError(conn.RemoteAddr(), err)
+		}
 		return
 	}
 

@@ -3,8 +3,10 @@ package transport
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -306,4 +308,59 @@ func TestServeLeavesNoGoroutinesBehind(t *testing.T) {
 	}
 
 	waitFor(t, "goroutines to drain", func() bool { return runtime.NumGoroutine() <= before+1 })
+}
+
+// OnFrameError is the positive signal that hostile input was processed and
+// rejected (rather than merely not noticed). Every invalid frame must produce
+// exactly one call, with a descriptive error.
+func TestOnFrameErrorFiresForEveryInvalidFrame(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		errs []error
+	)
+	l := fastLimits()
+	l.OnFrameError = func(_ net.Addr, err error) {
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+	}
+	addr, delivered, _, stop := startServer(t, l)
+	defer stop()
+
+	count := func() int { mu.Lock(); defer mu.Unlock(); return len(errs) }
+
+	var huge [5]byte
+	binary.BigEndian.PutUint32(huge[:4], 0xFFFFFFFF)
+	huge[4] = protocol.TypeFormatText
+
+	for i, in := range [][]byte{{}, {0, 0, 0, 0}, {0, 0, 0, 5, 0x7f, 1, 2, 3, 4}, huge[:]} {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = c.Write(in)
+		c.Close()
+		waitFor(t, "frame error to be reported", func() bool { return count() == i+1 })
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !errors.Is(errs[3], protocol.ErrPayloadTooLarge) {
+		t.Fatalf("oversized frame reported as %v, want ErrPayloadTooLarge", errs[3])
+	}
+	if !errors.Is(errs[2], protocol.ErrUnknownFormat) {
+		t.Fatalf("unknown format reported as %v", errs[2])
+	}
+	if delivered.Load() != 0 {
+		t.Fatal("an invalid frame was delivered")
+	}
+
+	// A VALID frame must not be reported as an error.
+	if err := legitSend(t, addr); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "valid frame delivered", func() bool { return delivered.Load() == 1 })
+	if len(errs) != 4 {
+		t.Fatalf("a valid frame raised an error callback: %d calls", len(errs))
+	}
 }

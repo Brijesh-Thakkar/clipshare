@@ -41,3 +41,16 @@ func fatalf(format string, args ...any) {
 	slog.Error(fmt.Sprintf(format, args...))
 	os.Exit(1)
 }
+
+// exitConfig is the process exit status for configuration errors: sysexits.h
+// EX_CONFIG (78). A service manager can then refuse to restart-loop on a
+// problem only a human can fix (bad flag, bad config file, missing or
+// unreadable password), via systemd's RestartPreventExitStatus=78, while
+// still restarting after genuine runtime failures (exit status 1).
+const exitConfig = 78
+
+// fatalConfig is fatalf for configuration errors: it exits with exitConfig.
+func fatalConfig(format string, args ...any) {
+	slog.Error(fmt.Sprintf(format, args...))
+	os.Exit(exitConfig)
+}

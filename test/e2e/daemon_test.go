@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -304,8 +305,52 @@ func TestFatalStartupErrorsAreVisibleAtEveryLogLevel(t *testing.T) {
 		if err == nil {
 			t.Fatalf("level %s: daemon started without a password", level)
 		}
+		// Configuration errors exit 78 (EX_CONFIG) so a service manager can
+		// refuse to restart-loop on something only a human can fix.
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 78 {
+			t.Errorf("level %s: exit status = %v, want 78 (EX_CONFIG)", level, err)
+		}
 		if !strings.Contains(string(out), "password is required") {
 			t.Errorf("level %s: fatal error not shown; output %q", level, out)
 		}
+	}
+}
+
+// Runtime failures (here: the TCP port is already taken) must NOT use the
+// config exit status: they can be transient, so the service manager should be
+// allowed to restart the daemon.
+func TestRuntimeStartupFailureIsRetryable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+
+	pw := filepath.Join(dir, "pw")
+	if err := os.WriteFile(pw, []byte("some-password\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	taken := l.Addr().String()
+
+	cmd := exec.Command(bin, "-listen", taken, "-password-file", pw)
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "XDG_CONFIG_HOME=")
+	out, err := cmd.CombinedOutput()
+
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		t.Fatalf("daemon should have failed to start, got err=%v output=%s", err, out)
+	}
+	if ee.ExitCode() != 1 {
+		t.Fatalf("exit status = %d, want 1 (retryable runtime failure)", ee.ExitCode())
+	}
+	if !strings.Contains(string(out), "failed to start TCP server") {
+		t.Fatalf("reason not shown: %s", out)
 	}
 }

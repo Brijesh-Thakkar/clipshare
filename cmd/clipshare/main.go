@@ -28,8 +28,9 @@ func main() {
 		if isHelp(err) {
 			os.Exit(0)
 		}
+		// Exit status 78 (see fatalConfig) tells a supervisor not to retry.
 		// flag already printed its own message for parse errors.
-		fatalf("clipshare: %v", err)
+		fatalConfig("clipshare: %v", err)
 	}
 
 	cfg := opts.cfg
@@ -37,7 +38,7 @@ func main() {
 
 	pw, err := resolvePassword(opts.password, opts.passwordFile, secret.NewLoader(), os.Stderr)
 	if err != nil {
-		fatalf("%v", err)
+		fatalConfig("%v", err)
 	}
 
 	// Derive keys ONCE. Argon2id is deliberately expensive (tens of ms,

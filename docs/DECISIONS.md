@@ -419,6 +419,36 @@ is not counted toward that package). `go build`, `go vet`, gofmt, and
 
 ---
 
+## 2026-10-01 — M1.5-config step 1: the three-way audit (before any change)
+
+Read from `cmd/clipshare/main.go`, `pkg/config/config.go` and `README.md` at
+commit `42fc9d4`.
+
+| setting | main.go flag (default) | pkg/config field / YAML key (default) | README claims (flag default / YAML key) |
+|---|---|---|---|
+| TCP listen | `-listen` (**"" = required**) | `ListenAddr` / `listen_addr` (`:9090`) | `-listen` `:9090` / `listen` |
+| broadcast dest | `-bcast` (`255.255.255.255:9999`) | `BcastAddr` / `bcast_addr` (`255.255.255.255:9999`) | `255.255.255.255:9091` / `bcast` |
+| discovery listen | `-bcast-listen` (`:9999`) | `BcastListen` / `bcast_listen` (`:9999`) | `:9091` / `bcast_listen` |
+| poll interval | `-interval` (500ms) | `PollInterval` / `poll_interval` (500ms) | `250ms` / `interval` |
+| max payload | **none** | `MaxPayloadSize` / `max_payload_size` (**1 MiB**, max 64 MiB) | `-max-payload-size` **10 MiB** / `max_payload_size` |
+| log level | **none** (std `log`, no levels) | `LogLevel` / `log_level` (`info`) | `-log-level` `info` / `log_level` |
+| config file | **none** | `resolveConfigPath` (`~/.config/clipshare/config.yaml`, no XDG) | `-config` |
+| password | `-password` (deprecated), `-password-file` | **deliberately absent** | `-password` "required" |
+
+Other facts: `pkg/config.Load` is fully tested (93% coverage) but never called;
+it already has the right "was this flag set" design (`CLIFlags.Provided`). It
+rejects unknown YAML keys; treats an empty file as a parse error (EOF);
+validates only non-emptiness of addresses (no port/host parsing). The real wire
+ceiling is `protocol.MaxPayloadSize` = 10 MiB regardless of any setting, so the
+config's 64 MiB bound and the unused field are both misleading today. Wire
+facts the README gets right: none of the defaults above except `-listen`/log.
+**Observed gaps:** (1) 3 flags + a config file exist only in docs/config pkg;
+(2) the README's YAML keys (`listen`, `bcast`, `interval`) match neither code
+path; (3) README ports (9091) and interval (250ms) are wrong for both main and
+config; (4) max payload default disagrees three ways (none/1 MiB/10 MiB).
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

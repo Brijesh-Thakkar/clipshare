@@ -197,6 +197,30 @@ ClipShare includes comprehensive unit tests and an end-to-end (E2E) integration 
 go test -v -race ./...
 ```
 
+### Network-namespace test (needs root)
+
+Loopback tests cannot tell two machines apart (every address is the same host).
+`scripts/netns-test.sh` runs two real daemons in separate network namespaces with
+distinct IPs (10.77.0.1 and 10.77.0.2) joined by a virtual switch, and checks
+discovery and delivery in both directions. It needs root and never touches your
+real interfaces; everything is removed on exit.
+
+```bash
+CGO_ENABLED=0 go build -o bin/clipshare ./cmd/clipshare   # as your own user
+sudo ./scripts/netns-test.sh                               # add --negative-control to prove it can fail
+sudo ./scripts/netns-test.sh cleanup                       # only after a killed run
+```
+
+This is **not** a substitute for testing on two real machines (it cannot cover
+Wi-Fi isolation, routers, firewalls or NAT). For that use `scripts/lan-test.sh`.
+
+### Fuzzing
+
+```bash
+go test ./pkg/protocol -run '^$' -fuzz FuzzReadFrame -fuzztime 60s
+```
+(also `FuzzParseBeacon` in `pkg/discovery`, and `FuzzDecrypt` / `FuzzRoundTrip` in `pkg/crypto`.)
+
 ### Run E2E Integration Suite Only
 
 ```bash

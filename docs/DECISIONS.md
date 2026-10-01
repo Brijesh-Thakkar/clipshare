@@ -683,6 +683,100 @@ was NOT verified with a stock image.
 
 ---
 
+## 2026-10-01 — M2 systemd user service
+
+**User service, not system (the requirement).** The daemon reads and writes the
+clipboard by running `xclip`, which must talk to the logged-in user's X server
+(`DISPLAY`, plus `XAUTHORITY` — under GNOME/XWayland a random per-session file such as
+`/run/user/1000/.mutter-Xwaylandauth.XXXXX`). A system service runs outside any session
+and has none of those, so `xclip` would fail on every poll. Consequences: it starts
+with `graphical-session.target` (`PartOf`/`After`/`WantedBy`) and stops with it; it
+does not run while logged out even with lingering; it inherits the session's display
+settings from the user manager's environment. GNOME imports them; for other desktops
+the README gives `systemctl --user import-environment DISPLAY XAUTHORITY WAYLAND_DISPLAY`.
+
+**Secret handling: `LoadCredential=` (chosen over a plain file path and over
+`Environment=`).** `Environment=PASSWORD=` would be visible in `systemctl show` and
+`/proc/PID/environ`. Pointing `-password-file` straight at `~/.config/clipshare/password`
+works with the M1 loader (owner + 0600 check) but the loader's check is the only guard.
+`LoadCredential=password:%h/.config/clipshare/password` + `-password-file %d/password`
+makes systemd read the file and hand the service a private 0400 copy; verified that the
+password is absent from cmdline, environ and `systemctl show`. **Tradeoff found:** systemd
+copies the file regardless of its mode, so ClipShare's own 0600 check only ever sees the
+copy. The 0600 requirement on the source is therefore enforced by `install.sh` at install
+time and documented; it is not re-checked at runtime.
+
+**Exit-status design (a correction found by testing).** I first put a `DISPLAY` check in
+`ExecStartPre=`. `RestartPreventExitStatus=` only inspects the *main* process, so a failing
+`ExecStartPre=` (and likewise a failed credential load, systemd status 243) is restarted
+anyway. Measured: a missing credential file restarted (NRestarts=1) until the check moved.
+Fix: the daemon checks `DISPLAY` and `xclip` itself and exits **78** (EX_CONFIG) for every
+configuration problem (bad flag/config, unusable password, no display, no xclip), runtime
+failures such as a busy port exit **1** (retryable), and the unit uses
+`RestartPreventExitStatus=78 243`. Verified: bad config and missing credential stay
+`failed` with 0 restarts and a reason in the journal; `kill -9` restarts.
+
+**Journald.** Under systemd (`JOURNAL_STREAM` set) the daemon writes key=value lines with a
+syslog priority prefix and no timestamp; systemd turns the prefix into the entry's
+PRIORITY. One record = one write and values are quoted, so a newline in a message cannot
+forge another entry's priority (tested). Verified against real journald: debug lines are
+priority 7, `-p warning` is empty during normal sync, `SYSLOG_IDENTIFIER=clipshare`, no
+clipboard content or password anywhere in the journal (run at debug level).
+
+**Hardening: what was verified, what was not.** Tested each directive empirically
+(`systemd-run --user -p ...`) and then end to end against a real X server (private Xvfb)
+with the unit as shipped.
+- *Accepted and enforced (kernel-side):* `NoNewPrivileges`, seccomp-based
+  `MemoryDenyWriteExecute`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`,
+  `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`,
+  `SystemCallArchitectures=native`, `KeyringMode=private`, `LimitCORE=0`, `UMask=0077`.
+  Verified enforced: `NoNewPrivs: 1` and `Seccomp: 2` in `/proc/PID/status`; separate probes
+  showed AF_NETLINK/AF_PACKET sockets and W+X mappings blocked, while the daemon + xclip
+  still sync both ways (so neither needs them).
+- *Fail on a user manager with 218/CAPABILITIES — omitted:* `ProtectKernelModules`,
+  `ProtectKernelLogs`, `ProtectClock`, `CapabilityBoundingSet=`, `PrivateDevices`.
+  They would be no-ops for an unprivileged process anyway.
+- ***Accepted but silently IGNORED on this machine — NOT verified as enforced:***
+  `ProtectSystem=strict`, `ProtectHome=read-only`, `ProtectProc`, `ProcSubset`,
+  `ProtectHostname`, `ProtectKernelTunables`, `ProtectControlGroups` (anything needing a
+  mount namespace). Cause: Ubuntu's AppArmor sets
+  `kernel.apparmor_restrict_unprivileged_userns=1`, so the user manager cannot create one;
+  systemd logs "…namespace setup is prohibited (container manager?), ignoring namespace
+  setup" and carries on. Proof: with `ProtectSystem=strict`, `touch /var/tmp/x` still
+  succeeded, identical to the unsandboxed control. The test script detects this, prints a
+  NOTE instead of a green tick, and substitutes a bubblewrap emulation (read-only root and
+  home): the daemon + xclip still sync both ways, so the directives should not break it
+  where they do apply. That is an approximation; on a system that allows user namespaces
+  the real thing remains untested by me. A drop-in to disable them is documented.
+- *`PrivateTmp` off on purpose:* it can hide `/tmp/.X11-unix` on pure-Xorg setups.
+
+**What the test script is.** `deployments/systemd/systemd-test.sh` (≈30 checks) runs a copy
+of the shipped unit under the real user manager (differences: ExecStart ports, credential
+path, `DISPLAY`) with a private Xvfb, loopback-only ports 29090/29999 and an unsandboxed
+peer, and removes everything it creates. It is not in CI: GitHub runners have no systemd
+user session, and it needs Xvfb.
+
+**Not verified at all (needs a human, listed in the README checklist):** logout/login
+persistence and reboot behaviour (testing them would end the developer's session), other
+desktops/compositors, and real two-machine operation (GATE A is still deferred).
+
+**Incident, disclosed.** While building the test I started a bubblewrap-wrapped daemon
+without setting `DISPLAY`, so it inherited the developer's real `DISPLAY=:0`. In two runs
+it read from and **overwrote the real desktop clipboard** with test tokens (and sent what
+it read, encrypted, to the loopback peer, whose fake clipboard lived in a temp dir that was
+deleted at exit). Nothing left the machine. The previous clipboard contents were lost.
+Fixed: the emulated daemon runs with `env -u XAUTHORITY -u WAYLAND_DISPLAY DISPLAY=<private>`,
+the script refuses to run if `$DISPLAY` equals the test display, and a check asserts the
+service under test has `DISPLAY` set to the private display. Lesson: a test that launches
+the real program must pin every environment variable that selects a real resource.
+
+**Other lessons recorded.** (1) Journald entries persist across runs, so the test scopes
+queries to `--since` its own start and to the daemon's `SYSLOG_IDENTIFIER`; before that it
+reported stale failures from earlier runs. (2) `bwrap` without `--unshare-pid` leaves its
+child running after the parent is killed; the script now uses `--unshare-pid`.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a
@@ -697,5 +791,7 @@ was NOT verified with a stock image.
   makes a broken xclip invisible to the user.
 - `sendBeacon` re-resolves the broadcast address every 3s and ignores errors;
   a broken `-bcast` value fails silently.
+- **Duplicate sends after a peer restarts.** The registry is keyed by node ID, which is regenerated on every start, so for up to 10 s (the peer TTL) a restarted peer appears twice at the same address. Senders deliver each item twice; the receiver correctly rejects the second as a replay and logs a WARN ("replayed message rejected"). Harmless but noisy. Fix: key by address or drop older entries for the same address. Seen in the systemd test log.
+- **No sd_notify.** The unit uses `Type=exec`; `systemctl start` returns once the process has exec'd, not once it is listening. Implementing `READY=1` is a few lines and would let dependants wait properly.
 - **Copies made before first discovery are silently lost.** The watcher records the clipboard hash, finds zero peers and drops the item; it is never retried when a peer appears. Surfaced by the netns harness. Fix options: keep the latest unsent item and flush on first peer, or log a debug line when dropping.
 - `transport.Server` handler does not receive the remote address, so "Received/rejected" logs cannot name the peer.

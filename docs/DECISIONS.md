@@ -533,6 +533,18 @@ README-vs-flags check in CI.
 
 ---
 
+## 2026-10-01 — M1.5-config: a bug my own change introduced, found by running it
+
+Routing the std `log` package through slog (for `-log-level`) made `log.Fatalf`
+messages INFO-level, so `-log-level warn|error` silently swallowed fatal startup
+errors. Found by running the real binary, not by the unit tests — a reminder that
+the process-level test (`test/e2e`) earns its keep. Fixed with `fatalf()` (logs at
+ERROR, never filtered) plus a test over all four levels that failed before the fix.
+Side effect to know: at `warn`/`error` the info lines "listening on…" and
+"clipshare stopped" are hidden by design.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

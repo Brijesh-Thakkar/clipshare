@@ -103,14 +103,20 @@ func TestAuthenticatedRegistryRejectsForgeries(t *testing.T) {
 
 func TestPeerTableIsBounded(t *testing.T) {
 	r := NewRegistry("victim", ":9090", ":0", "127.0.0.1:9")
+	// Many DISTINCT peers (distinct source addresses). The registry identifies a
+	// peer by address, so the same address with many ids is one peer, not many;
+	// see restart_test.go.
+	spoof := func(i int) *net.UDPAddr {
+		return &net.UDPAddr{IP: net.IPv4(10, 1, byte(i>>8), byte(i)), Port: 40000}
+	}
 	for i := 0; i < MaxPeers*3; i++ {
-		r.registerBeaconFrom(Beacon{ID: fmt.Sprintf("spoof-%d", i), Addr: ":9090"}, lanSrc)
+		r.registerBeaconFrom(Beacon{ID: fmt.Sprintf("spoof-%d", i), Addr: ":9090"}, spoof(i))
 	}
 	if n := len(r.Peers()); n != MaxPeers {
 		t.Fatalf("peers = %d, want capped at %d", n, MaxPeers)
 	}
 	// Known peers can still refresh when the table is full.
-	r.registerBeaconFrom(Beacon{ID: "spoof-0", Addr: ":9091"}, lanSrc)
+	r.registerBeaconFrom(Beacon{ID: "spoof-0", Addr: ":9091"}, spoof(0))
 	if n := len(r.Peers()); n != MaxPeers {
 		t.Fatalf("peers = %d after refresh", n)
 	}

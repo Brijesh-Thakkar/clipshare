@@ -561,6 +561,30 @@ of this source, but a binary-release process should ship their notices (M5).
 
 ---
 
+## 2026-10-01 — SECURITY.md made accurate for today; owner action recorded
+
+`SECURITY.md` told reporters to use GitHub private vulnerability reporting and
+linked the advisory form, but the setting is not enabled (owner will do it). A
+security policy that promises a channel that does not exist is worse than none:
+a reporter may give up or post publicly. Rewritten so it is true now: it names
+private reporting as the preferred route *only if the button is shown*, and gives a
+working fallback (a public "Security contact request" issue with no technical
+details, answered by arranging a private channel). Response-time language is
+phrased as a goal, not a guarantee. A MAINTAINER TODO comment in the file says
+exactly what to delete once the setting is on. No personal email is published.
+
+## Owner action items (not code; nothing else will do these)
+
+- [ ] **Enable private vulnerability reporting** on the GitHub repo (Settings ->
+  Code security -> Private vulnerability reporting), then edit `SECURITY.md` as its
+  TODO comment describes (remove the "not confirmed to be enabled yet" sentence and
+  the fallback paragraph).
+- [ ] **Run GATE A** (`scripts/lan-test.sh`) on two real machines before any release
+  tag or M2 work: M1's crypto, the config rewrite and the discovery fix have never
+  run outside loopback.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

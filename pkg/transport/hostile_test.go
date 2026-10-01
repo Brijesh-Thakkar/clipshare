@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,9 +21,26 @@ import (
 // stop function that asserts a clean shutdown.
 func startServer(t *testing.T, l Limits) (addr string, delivered, rejected *atomic.Int32, stop func()) {
 	t.Helper()
+	addr, delivered, rejected, _, stop = startServerProbe(t, l)
+	return addr, delivered, rejected, stop
+}
 
-	delivered, rejected = new(atomic.Int32), new(atomic.Int32)
+// startServerProbe is startServer that also returns a counter of frame errors
+// (admitted connections that did not yield a valid frame). Together with the
+// rejected counter these are the POSITIVE events tests wait for, instead of
+// sleeping and asserting that nothing happened.
+func startServerProbe(t *testing.T, l Limits) (addr string, delivered, rejected, frameErrs *atomic.Int32, stop func()) {
+	t.Helper()
+
+	delivered, rejected, frameErrs = new(atomic.Int32), new(atomic.Int32), new(atomic.Int32)
 	l.OnReject = func(net.Addr, string) { rejected.Add(1) }
+	userHook := l.OnFrameError
+	l.OnFrameError = func(a net.Addr, err error) {
+		frameErrs.Add(1)
+		if userHook != nil {
+			userHook(a, err)
+		}
+	}
 
 	s := NewServer("127.0.0.1:0")
 	s.SetLimits(l)
@@ -48,7 +66,7 @@ func startServer(t *testing.T, l Limits) (addr string, delivered, rejected *atom
 			t.Error("Serve did not return after cancel (leaked handler goroutine?)")
 		}
 	}
-	return s.Addr().String(), delivered, rejected, stop
+	return s.Addr().String(), delivered, rejected, frameErrs, stop
 }
 
 func legitSend(t *testing.T, addr string) error {
@@ -103,11 +121,16 @@ func TestIdleConnectionFloodIsCappedAndRecovers(t *testing.T) {
 
 	waitFor(t, "excess connections to be rejected", func() bool { return rejected.Load() >= 16 })
 
-	// While the slots are occupied a legitimate frame cannot be delivered...
+	// While the slots are occupied a legitimate frame cannot be delivered. Observe
+	// the REFUSAL itself (the reject counter must rise for this very connection),
+	// not merely that nothing arrived: absence after a sleep also happens when the
+	// connection was never processed.
+	rejectedBefore := rejected.Load()
 	_ = legitSend(t, addr)
-	time.Sleep(50 * time.Millisecond)
+	waitFor(t, "the legitimate connection to be refused while the flood is held",
+		func() bool { return rejected.Load() > rejectedBefore })
 	if delivered.Load() != 0 {
-		t.Fatal("expected legit peer to be starved only while the flood is held")
+		t.Fatal("a refused connection was delivered")
 	}
 
 	// ...but the read deadline reaps the idle connections and service resumes.
@@ -183,7 +206,7 @@ func TestOversizedDeclaredLengthIsRejectedWithoutDelivery(t *testing.T) {
 }
 
 func TestGarbageAndTruncatedInputNeverPanicOrDeliver(t *testing.T) {
-	addr, delivered, _, stop := startServer(t, fastLimits())
+	addr, delivered, rejected, frameErrs, stop := startServerProbe(t, fastLimits())
 	defer stop()
 
 	inputs := [][]byte{
@@ -195,23 +218,41 @@ func TestGarbageAndTruncatedInputNeverPanicOrDeliver(t *testing.T) {
 		[]byte("GET / HTTP/1.1\r\n\r\n"),  // wrong protocol entirely
 		{0xff, 0xff, 0xff, 0xff, 1, 1, 1}, // huge length
 	}
-	for _, in := range inputs {
+	for i, in := range inputs {
 		c, err := net.Dial("tcp", addr)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, _ = c.Write(in)
 		c.Close() // disconnect mid-message
+
+		// Barrier: do not send the next input until the server has REPORTED a
+		// frame error for this one. So every input provably reached the parser and
+		// was rejected there, and none was merely skipped or still in flight.
+		want := int32(i + 1)
+		waitFor(t, "the server to reject hostile input #"+strconv.Itoa(i),
+			func() bool { return frameErrs.Load() == want })
 	}
 
-	time.Sleep(100 * time.Millisecond)
+	if got := frameErrs.Load(); got != int32(len(inputs)) {
+		t.Fatalf("frame errors = %d, want %d (one per hostile input)", got, len(inputs))
+	}
+	if rejected.Load() != 0 {
+		t.Fatalf("%d hostile connections were refused at admission, so they never reached the parser", rejected.Load())
+	}
 	if delivered.Load() != 0 {
 		t.Fatalf("malformed input delivered %d items", delivered.Load())
 	}
+
+	// The server is still alive and serves a legitimate peer, and a VALID frame
+	// is not counted as an error.
 	if err := legitSend(t, addr); err != nil {
 		t.Fatalf("server died or wedged after hostile input: %v", err)
 	}
 	waitFor(t, "legit item delivered", func() bool { return delivered.Load() == 1 })
+	if got := frameErrs.Load(); got != int32(len(inputs)) {
+		t.Fatalf("a valid frame was counted as a frame error: %d", got)
+	}
 }
 
 func TestRateLimitRejectsBurstThenRefills(t *testing.T) {

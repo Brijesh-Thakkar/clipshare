@@ -190,8 +190,9 @@ set_clip() { printf '%s' "$2" > "$TMP/clip-$1.new" && mv "$TMP/clip-$1.new" "$TM
 get_clip() { cat "$TMP/clip-$1" 2>/dev/null || true; }
 
 # transfer <from> <to> <label> : keep writing fresh tokens on <from> until one
-# shows up on <to>. A copy made BEFORE discovery completes is dropped by the
-# daemon (no peers yet), so a new distinct value is written each second.
+# shows up on <to>. (A copy made before any peer is discovered is HELD by the daemon for up
+# to 30 s and sent when a peer appears, so the first token may arrive late; a new distinct
+# value each second keeps the loop independent of that timing.)
 # Returns 0 on success and sets TRANSFER_TRIES.
 transfer() {
   local from="$1" to="$2" label="$3" i tok

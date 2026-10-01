@@ -23,9 +23,19 @@ type Engine struct {
 	board    clipboard.Clipboard
 	interval time.Duration
 
+	// newTicker creates the polling tick source. It is time.NewTicker in
+	// production; tests replace it with a manually driven channel so the
+	// watcher can be stepped deterministically instead of with sleeps.
+	newTicker func(time.Duration) (ticks <-chan time.Time, stop func())
+
 	mu          sync.Mutex
 	lastHash    [32]byte
 	hasLastHash bool
+}
+
+func realTicker(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTicker(d)
+	return t.C, t.Stop
 }
 
 // NewEngine creates a new clipboard synchronization engine.
@@ -36,8 +46,9 @@ func NewEngine(
 	pollInterval time.Duration,
 ) *Engine {
 	return &Engine{
-		board:    board,
-		interval: pollInterval,
+		board:     board,
+		interval:  pollInterval,
+		newTicker: realTicker,
 	}
 }
 
@@ -63,15 +74,15 @@ func (e *Engine) StartWatcher(
 		return errors.New("onLocalChange must not be nil")
 	}
 
-	ticker := time.NewTicker(e.interval)
-	defer ticker.Stop()
+	ticks, stopTicker := e.newTicker(e.interval)
+	defer stopTicker()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 
-		case <-ticker.C:
+		case <-ticks:
 			item, err := e.board.Read(ctx, clipboard.FormatText)
 			if err != nil {
 				// A temporary clipboard error should not terminate the

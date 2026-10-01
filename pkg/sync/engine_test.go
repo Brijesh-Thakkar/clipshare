@@ -75,15 +75,118 @@ func (f *fakeClipboard) Write(
 	return nil
 }
 
+// manualTicker replaces the engine's ticker so tests drive the watcher
+// deterministically instead of with sleeps.
+//
+// The channel is UNBUFFERED. tick() therefore returns only once the watcher
+// has received the tick, and the watcher receives its next tick only after it
+// has finished processing the previous one (read, hash, callback). So when
+// tick() returns, every EARLIER tick is guaranteed to have been fully
+// processed; calling tick() once more acts as a barrier.
+type manualTicker struct{ ch chan time.Time }
+
+func newManualTicker() *manualTicker { return &manualTicker{ch: make(chan time.Time)} }
+
+func (m *manualTicker) factory(time.Duration) (<-chan time.Time, func()) {
+	return m.ch, func() {}
+}
+
+// tick delivers one poll tick. The watchdog only turns a hang into a clear
+// failure; it is not used for synchronization.
+func (m *manualTicker) tick(t *testing.T) {
+	t.Helper()
+	select {
+	case m.ch <- time.Time{}:
+	case <-time.After(10 * time.Second):
+		t.Fatal("watcher is not consuming ticks (stuck or exited)")
+	}
+}
+
+// startWatcher runs engine.StartWatcher in a goroutine driven by a manual
+// ticker. Items passed to the callback arrive on received (buffered so the
+// callback never blocks the watcher); the watcher's return value arrives on
+// done.
+func startWatcher(t *testing.T, engine *Engine, ctx context.Context) (tk *manualTicker, received <-chan clipboard.Item, done <-chan error) {
+	t.Helper()
+
+	tk = newManualTicker()
+	engine.newTicker = tk.factory
+
+	rec := make(chan clipboard.Item, 16)
+	d := make(chan error, 1)
+
+	go func() {
+		d <- engine.StartWatcher(ctx, func(item clipboard.Item) { rec <- item })
+	}()
+
+	return tk, rec, d
+}
+
+// stopWatcher cancels the watcher and requires a clean, prompt exit.
+func stopWatcher(t *testing.T, cancel context.CancelFunc, done <-chan error) {
+	t.Helper()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("StartWatcher() returned unexpected error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("StartWatcher() did not stop after context cancellation")
+	}
+}
+
+// mustReceive returns the next delivered item (watchdog only).
+func mustReceive(t *testing.T, ch <-chan clipboard.Item, what string) clipboard.Item {
+	t.Helper()
+	select {
+	case it := <-ch:
+		return it
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for: %s", what)
+		return clipboard.Item{}
+	}
+}
+
+// blockingClipboard's Read signals that it has been entered and then blocks
+// until its context is cancelled. It lets a test cancel the watcher at the
+// exact moment it is inside Read.
+type blockingClipboard struct{ entered chan struct{} }
+
+func (b *blockingClipboard) Read(ctx context.Context, _ clipboard.Format) (clipboard.Item, error) {
+	b.entered <- struct{}{}
+	<-ctx.Done()
+	return clipboard.Item{}, ctx.Err()
+}
+
+func (b *blockingClipboard) Write(context.Context, clipboard.Item) error { return nil }
+
+// flakyClipboard fails the first n reads with a transient error, then behaves
+// like a normal clipboard holding item.
+type flakyClipboard struct {
+	mu       sync.Mutex
+	failures int
+	item     clipboard.Item
+}
+
+func (f *flakyClipboard) Read(context.Context, clipboard.Format) (clipboard.Item, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failures > 0 {
+		f.failures--
+		return clipboard.Item{}, errors.New("transient clipboard error")
+	}
+	return f.item, nil
+}
+
+func (f *flakyClipboard) Write(context.Context, clipboard.Item) error { return nil }
+
 func TestStartWatcherDetectsLocalChange(t *testing.T) {
 	board := &fakeClipboard{}
 
 	if err := board.Write(
 		context.Background(),
-		clipboard.Item{
-			Data:   []byte("initial"),
-			Format: clipboard.FormatText,
-		},
+		clipboard.Item{Data: []byte("initial"), Format: clipboard.FormatText},
 	); err != nil {
 		t.Fatalf("failed to initialize fake clipboard: %v", err)
 	}
@@ -93,62 +196,34 @@ func TestStartWatcherDetectsLocalChange(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	received := make(chan clipboard.Item, 1)
-	watcherErr := make(chan error, 1)
+	tk, received, done := startWatcher(t, engine, ctx)
 
-	go func() {
-		err := engine.StartWatcher(ctx, func(item clipboard.Item) {
-			received <- item
-		})
+	tk.tick(t)
+	got := mustReceive(t, received, "initial clipboard content")
 
-		watcherErr <- err
-	}()
-
-	select {
-	case got := <-received:
-		if got.Format != clipboard.FormatText {
-			t.Fatalf(
-				"format mismatch: got %q, want %q",
-				got.Format,
-				clipboard.FormatText,
-			)
-		}
-
-		if !bytes.Equal(got.Data, []byte("initial")) {
-			t.Fatalf(
-				"data mismatch: got %q, want %q",
-				got.Data,
-				[]byte("initial"),
-			)
-		}
-
-	case <-time.After(1 * time.Second):
-		t.Fatal("watcher did not detect local clipboard content")
+	if got.Format != clipboard.FormatText {
+		t.Fatalf("format mismatch: got %q, want %q", got.Format, clipboard.FormatText)
+	}
+	if !bytes.Equal(got.Data, []byte("initial")) {
+		t.Fatalf("data mismatch: got %q, want %q", got.Data, []byte("initial"))
 	}
 
-	cancel()
-
-	select {
-	case err := <-watcherErr:
-		if err != nil {
-			t.Fatalf(
-				"StartWatcher() returned unexpected error: %v",
-				err,
-			)
-		}
-
-	case <-time.After(1 * time.Second):
-		t.Fatal("StartWatcher() did not stop after context cancellation")
+	// A later local change is detected on a later tick.
+	if err := board.Write(ctx, clipboard.Item{Data: []byte("second"), Format: clipboard.FormatText}); err != nil {
+		t.Fatal(err)
 	}
+	tk.tick(t)
+	if got := mustReceive(t, received, "changed clipboard content"); !bytes.Equal(got.Data, []byte("second")) {
+		t.Fatalf("data mismatch: got %q, want %q", got.Data, "second")
+	}
+
+	stopWatcher(t, cancel, done)
 }
 
 func TestStartWatcherIgnoresDuplicateContent(t *testing.T) {
 	board := &fakeClipboard{}
 
-	initial := clipboard.Item{
-		Data:   []byte("same-content"),
-		Format: clipboard.FormatText,
-	}
+	initial := clipboard.Item{Data: []byte("same-content"), Format: clipboard.FormatText}
 
 	if err := board.Write(context.Background(), initial); err != nil {
 		t.Fatalf("failed to initialize fake clipboard: %v", err)
@@ -159,60 +234,26 @@ func TestStartWatcherIgnoresDuplicateContent(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	received := make(chan clipboard.Item, 2)
-	watcherErr := make(chan error, 1)
+	tk, received, done := startWatcher(t, engine, ctx)
 
-	go func() {
-		err := engine.StartWatcher(ctx, func(item clipboard.Item) {
-			received <- item
-		})
-
-		watcherErr <- err
-	}()
-
-	// The first observation should be delivered.
-	select {
-	case got := <-received:
-		if !bytes.Equal(got.Data, initial.Data) {
-			t.Fatalf(
-				"unexpected data: got %q, want %q",
-				got.Data,
-				initial.Data,
-			)
-		}
-
-	case <-time.After(1 * time.Second):
-		t.Fatal("watcher did not detect initial clipboard content")
+	// The first observation is delivered.
+	tk.tick(t)
+	if got := mustReceive(t, received, "initial clipboard content"); !bytes.Equal(got.Data, initial.Data) {
+		t.Fatalf("unexpected data: got %q, want %q", got.Data, initial.Data)
 	}
 
-	// Give the watcher several opportunities to observe the same content.
-	time.Sleep(50 * time.Millisecond)
-
-	select {
-	case got := <-received:
-		t.Fatalf(
-			"duplicate clipboard content triggered callback: %q",
-			got.Data,
-		)
-
-	default:
-		// Expected: duplicate content was suppressed.
+	// Give the watcher several more opportunities to observe the SAME content.
+	// Each tick() returns only after the previous tick was fully processed, so
+	// the final tick() is a barrier: nothing is still in flight after it.
+	for i := 0; i < 4; i++ {
+		tk.tick(t)
 	}
 
-	cancel()
-
-	select {
-	case err := <-watcherErr:
-		if err != nil {
-			t.Fatalf(
-				"StartWatcher() returned unexpected error: %v",
-				err,
-			)
-		}
-
-	case <-time.After(1 * time.Second):
-		t.Fatal("StartWatcher() did not stop after context cancellation")
+	if n := len(received); n != 0 {
+		t.Fatalf("duplicate clipboard content triggered %d callback(s)", n)
 	}
+
+	stopWatcher(t, cancel, done)
 }
 
 func TestOnRemoteItemPreventsEcho(t *testing.T) {
@@ -223,76 +264,49 @@ func TestOnRemoteItemPreventsEcho(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	received := make(chan clipboard.Item, 1)
-	watcherErr := make(chan error, 1)
+	tk, received, done := startWatcher(t, engine, ctx)
 
-	go func() {
-		err := engine.StartWatcher(ctx, func(item clipboard.Item) {
-			received <- item
-		})
-
-		watcherErr <- err
-	}()
-
-	remoteItem := clipboard.Item{
-		Data:   []byte("remote-clipboard-content"),
-		Format: clipboard.FormatText,
-	}
+	remoteItem := clipboard.Item{Data: []byte("remote-clipboard-content"), Format: clipboard.FormatText}
 
 	if err := engine.OnRemoteItem(ctx, remoteItem); err != nil {
 		t.Fatalf("OnRemoteItem() failed: %v", err)
 	}
 
-	// OnRemoteItem records the remote hash before writing to the
-	// clipboard. Therefore the watcher must suppress the same content.
-	select {
-	case got := <-received:
-		t.Fatalf(
-			"remote clipboard item caused an echo: got %q",
-			got.Data,
-		)
+	// OnRemoteItem records the remote hash before writing to the clipboard, so
+	// the watcher must observe the written item and suppress it. Two ticks:
+	// the second returns only after the first was completely processed, so the
+	// watcher has PROVABLY looked at the clipboard (a fixed sleep would pass
+	// vacuously on a slow machine).
+	tk.tick(t)
+	tk.tick(t)
 
-	case <-time.After(100 * time.Millisecond):
-		// Expected: watcher observed the remote item but suppressed it.
+	if n := len(received); n != 0 {
+		got := <-received
+		t.Fatalf("remote clipboard item caused an echo: got %q", got.Data)
 	}
 
-	// Verify that the remote item was actually written to the
-	// local clipboard.
+	// Verify that the remote item was actually written to the local clipboard.
 	got, err := board.Read(ctx, clipboard.FormatText)
 	if err != nil {
 		t.Fatalf("failed to read fake clipboard: %v", err)
 	}
-
 	if got.Format != remoteItem.Format {
-		t.Fatalf(
-			"format mismatch: got %q, want %q",
-			got.Format,
-			remoteItem.Format,
-		)
+		t.Fatalf("format mismatch: got %q, want %q", got.Format, remoteItem.Format)
 	}
-
 	if !bytes.Equal(got.Data, remoteItem.Data) {
-		t.Fatalf(
-			"data mismatch: got %q, want %q",
-			got.Data,
-			remoteItem.Data,
-		)
+		t.Fatalf("data mismatch: got %q, want %q", got.Data, remoteItem.Data)
 	}
 
-	cancel()
-
-	select {
-	case err := <-watcherErr:
-		if err != nil {
-			t.Fatalf(
-				"StartWatcher() returned unexpected error: %v",
-				err,
-			)
-		}
-
-	case <-time.After(1 * time.Second):
-		t.Fatal("StartWatcher() did not stop after context cancellation")
+	// A genuinely new local copy afterwards is still delivered.
+	if err := board.Write(ctx, clipboard.Item{Data: []byte("local-after"), Format: clipboard.FormatText}); err != nil {
+		t.Fatal(err)
 	}
+	tk.tick(t)
+	if got := mustReceive(t, received, "local copy after a remote item"); !bytes.Equal(got.Data, []byte("local-after")) {
+		t.Fatalf("got %q", got.Data)
+	}
+
+	stopWatcher(t, cancel, done)
 }
 
 func TestOnRemoteItemRollsBackHashOnWriteError(t *testing.T) {
@@ -421,4 +435,67 @@ func (f *failingClipboard) Write(
 	item clipboard.Item,
 ) error {
 	return f.err
+}
+
+// TestStartWatcherStopsWhenCancelledInsideRead forces the branch that coverage
+// used to show only intermittently: the context is cancelled while the watcher
+// is INSIDE Read, so Read returns the context error and the watcher must exit
+// cleanly instead of treating it as a transient clipboard failure. The test
+// holds the watcher inside Read, so the ordering is guaranteed, not lucky.
+func TestStartWatcherStopsWhenCancelledInsideRead(t *testing.T) {
+	board := &blockingClipboard{entered: make(chan struct{}, 1)}
+	engine := NewEngine(board, time.Hour)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tk, _, done := startWatcher(t, engine, ctx)
+
+	tk.tick(t)
+	<-board.entered // the watcher is now blocked inside Read
+
+	stopWatcher(t, cancel, done)
+}
+
+// A transient clipboard error must not stop the daemon: the next tick retries
+// and the item is then delivered.
+func TestStartWatcherSurvivesTransientReadErrors(t *testing.T) {
+	board := &flakyClipboard{
+		failures: 2,
+		item:     clipboard.Item{Data: []byte("recovered"), Format: clipboard.FormatText},
+	}
+	engine := NewEngine(board, time.Hour)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tk, received, done := startWatcher(t, engine, ctx)
+
+	tk.tick(t) // fails
+	tk.tick(t) // fails
+	if n := len(received); n != 0 {
+		t.Fatal("delivered an item while the clipboard was failing")
+	}
+
+	tk.tick(t) // succeeds
+	if got := mustReceive(t, received, "item after transient errors"); !bytes.Equal(got.Data, []byte("recovered")) {
+		t.Fatalf("got %q", got.Data)
+	}
+
+	stopWatcher(t, cancel, done)
+}
+
+func TestStartWatcherRejectsBadConfiguration(t *testing.T) {
+	ctx := context.Background()
+	cb := func(clipboard.Item) {}
+
+	if err := NewEngine(nil, time.Second).StartWatcher(ctx, cb); err == nil {
+		t.Error("nil clipboard accepted")
+	}
+	if err := NewEngine(&fakeClipboard{}, 0).StartWatcher(ctx, cb); err == nil {
+		t.Error("zero interval accepted")
+	}
+	if err := NewEngine(&fakeClipboard{}, time.Second).StartWatcher(ctx, nil); err == nil {
+		t.Error("nil callback accepted")
+	}
 }

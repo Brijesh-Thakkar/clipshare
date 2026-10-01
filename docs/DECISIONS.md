@@ -777,6 +777,45 @@ child running after the parent is killed; the script now uses `--unshare-pid`.
 
 ---
 
+## 2026-10-01 — M2.5.1 pkg/sync tests made deterministic (root cause found)
+
+**Symptom:** `pkg/sync` coverage alternated between 83.3% and 88.1% across four
+sessions with no code change. No test ever *failed* (0 failures in 100 `-race`
+runs), so this was invisible as "flakiness" — but coverage that depends on the run
+means the tests do not control what they exercise.
+**Diagnosis (measured, not guessed):** 30 fresh coverage runs gave 26 × 83.3% and
+4 × 88.1% (13%). Diffing the two profiles showed exactly one pair of statements,
+`engine.go:76-81` — "the clipboard read failed *because the context was cancelled*;
+return cleanly". It runs only if the test's `cancel()` lands while the watcher is
+already inside `Read`; if `cancel()` lands while the watcher waits in `select`, the
+`ctx.Done()` case wins instead. Which happens depended on goroutine scheduling against
+a real 10 ms ticker. Related hazards found in the same tests: `time.Sleep(50ms)` standing
+in for "the watcher has had several chances", and `time.After(100ms)` used to assert that
+*nothing* happened — vacuous on a slow or loaded machine, because it passes even if the
+watcher never looked at the clipboard (the echo-suppression test could pass without ever
+testing echo suppression).
+**Fix (not retries, not longer timeouts):** an injectable tick source on `Engine`
+(`newTicker`, defaulting to `time.NewTicker`; production behaviour unchanged). Tests use an
+UNBUFFERED manual ticker, which gives a precise guarantee: `tick()` returns once the watcher
+has taken the tick, and the watcher takes its next tick only after fully processing the
+previous one, so a completed `tick()` is a barrier for everything before it. "No duplicate
+callback" is now asserted after a barrier, with no waiting. A `blockingClipboard` holds
+the watcher inside `Read` so the cancel-in-Read branch is hit deliberately, and a flaky
+clipboard test covers "transient errors do not stop the daemon". Remaining timeouts in the
+file (10 s) are watchdogs that turn a hang into a clear failure; nothing synchronizes on them.
+The existing tests keep their names and assertions (they now also check a later local change
+is detected and that a local copy after a remote item is delivered); that rewrite is the
+intended change here.
+**Evidence after:** 60/60 fresh runs report 93.2% coverage (was 83.3/88.1); `go test -race
+-count=50` passes; passes under 16 CPU-burning processes at `-cpu` 1, 2, 4 and 12; package
+test time dropped from ~0.18 s to ~0.02 s per run because nothing sleeps. Coverage rose to
+93.2% because the formerly intermittent branch is now always executed.
+**Not covered by this fix:** `test/e2e` still uses a real 50 ms ticker and polling loops;
+those tests exercise real sockets and real time by design and have not flaked, but they are
+the next place to look if CI ever does.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a
@@ -785,8 +824,7 @@ child running after the parent is killed; the script now uses `--unshare-pid`.
   is unauthenticated and the peer map is unbounded. Unbounded goroutines per
   inbound connection. All tracked in M1.
 - ~~`pkg/config` is unused by `cmd/clipshare`~~ — fixed in M1.5-config.
-- `pkg/sync` coverage varies between runs (88.1% vs 83.3%), implying
-  timing-dependent tests that could flake in CI. Not investigated yet.
+- ~~`pkg/sync` coverage varies between runs~~ — root-caused and fixed in M2.5.1.
 - `pkg/sync.StartWatcher` swallows all clipboard read errors silently, which
   makes a broken xclip invisible to the user.
 - `sendBeacon` re-resolves the broadcast address every 3s and ignores errors;

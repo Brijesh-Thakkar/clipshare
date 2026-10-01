@@ -585,6 +585,27 @@ exactly what to delete once the setting is on. No personal email is published.
 
 ---
 
+## 2026-10-01 — Tracked milestone (not started): make pkg/sync tests deterministic
+
+**Evidence:** `pkg/sync` coverage has varied run to run across three separate
+sessions (88.1% vs 83.3% in M0; 88.1% / 83.3% again in M1 and M1.5-config), with
+no code change in between. Coverage that depends on the run means some
+statements execute only sometimes, i.e. timing decides what the tests exercise.
+That is a genuine race between the test and the code, not measurement noise.
+**Why it matters:** flaky tests get ignored, and ignored tests stop catching
+regressions; the engine is the part that prevents sync loops.
+**Required approach when we get to it (decided now so it is not diluted later):**
+find the actual cause first (run `go test -count=200 -race ./pkg/sync`, capture
+which lines differ between runs with per-run cover profiles, read the sleeps and
+ticker use in `engine_test.go` and `StartWatcher`); then fix it with
+*synchronization points* (channels/WaitGroups signalled by the code under test) or
+an *injected clock/ticker* so the engine can be stepped deterministically.
+**Explicitly not acceptable:** retries, `-count` loops in CI, or longer timeouts and
+sleeps — they hide the race without removing it. Done when: 500 consecutive
+`-race` runs produce identical coverage and zero failures.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a

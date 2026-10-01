@@ -355,7 +355,20 @@ func (r *Registry) registerBeacon(beacon Beacon) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, known := r.peers[beacon.ID]; !known && len(r.peers) >= MaxPeers {
+	// An address identifies a peer; the node id does not. The id is random per
+	// process, so a peer that restarts reappears with a NEW id at the SAME
+	// address. Drop any other entry for that address: otherwise the stale one
+	// lingers until PeerTTL and the sender delivers every item twice to one
+	// host (and a restart in a full table would be refused as a "new" peer).
+	replaced := false
+	for id, p := range r.peers {
+		if p.Addr == beacon.Addr && id != beacon.ID {
+			delete(r.peers, id)
+			replaced = true
+		}
+	}
+
+	if _, known := r.peers[beacon.ID]; !known && !replaced && len(r.peers) >= MaxPeers {
 		return
 	}
 

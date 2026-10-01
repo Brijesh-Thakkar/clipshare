@@ -426,3 +426,92 @@ func TestMissingDisplayOrXclipIsAConfigError(t *testing.T) {
 		}
 	}
 }
+
+// startLoopbackDaemon runs a real daemon on loopback with a file-backed fake
+// xclip. tcp/udp are its ports; peerUDP is the discovery port it announces to.
+type loopbackNode struct {
+	cmd      *exec.Cmd
+	clipFile string
+	logs     *lockedBuffer
+}
+
+func startLoopbackNode(t *testing.T, bin, dir, name string, tcp, udp, peerUDP int) *loopbackNode {
+	t.Helper()
+
+	binDir := filepath.Join(dir, name+"-bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fake := "#!/bin/sh\ncase \"$*\" in\n *\" -o\"*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; cat \"$FAKE_CLIP_FILE\" ;;\n *\" -i\"*) cat > \"$FAKE_CLIP_FILE.tmp\" && mv \"$FAKE_CLIP_FILE.tmp\" \"$FAKE_CLIP_FILE\" ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(binDir, "xclip"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pw := filepath.Join(dir, "pw")
+	if err := os.WriteFile(pw, []byte(daemonPassword+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	n := &loopbackNode{clipFile: filepath.Join(dir, name+"-clip"), logs: &lockedBuffer{}}
+	n.cmd = exec.Command(bin,
+		"-listen", fmt.Sprintf("127.0.0.1:%d", tcp),
+		"-bcast-listen", fmt.Sprintf("127.0.0.1:%d", udp),
+		"-bcast", fmt.Sprintf("127.0.0.1:%d", peerUDP),
+		"-password-file", pw, "-interval", "50ms", "-log-level", "debug",
+	)
+	n.cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "DISPLAY=:fake", "FAKE_CLIP_FILE="+n.clipFile)
+	n.cmd.Stdout, n.cmd.Stderr = n.logs, n.logs
+	if err := n.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n.cmd.Process.Kill(); _ = n.cmd.Wait() })
+
+	eventually(t, name+" to listen", 15*time.Second, func() bool {
+		return strings.Contains(n.logs.String(), "listening on")
+	})
+	return n
+}
+
+func (n *loopbackNode) setClip(t *testing.T, s string) {
+	t.Helper()
+	if err := os.WriteFile(n.clipFile+".new", []byte(s), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(n.clipFile+".new", n.clipFile); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (n *loopbackNode) clip() string { b, _ := os.ReadFile(n.clipFile); return string(b) }
+
+// The user-facing bug: a copy made BEFORE any peer has been discovered used to
+// be recorded as "seen", find no peers, and be dropped forever. Here A copies
+// while alone, and only then does B come up; B must still receive the item.
+func TestCopyMadeBeforeDiscoveryIsDeliveredWhenAPeerAppears(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+
+	ta, ua := freeTCPPort(t), freeUDPPort(t)
+	tb, ub := freeTCPPort(t), freeUDPPort(t)
+
+	a := startLoopbackNode(t, bin, dir, "a", ta, ua, ub)
+
+	const token = "copied-before-any-peer-existed"
+	a.setClip(t, token)
+
+	// Make sure A has actually looked at its clipboard while alone.
+	eventually(t, "A to observe the copy with no peers", 10*time.Second, func() bool {
+		return strings.Contains(a.logs.String(), "no peer") || strings.Contains(a.logs.String(), "holding")
+	})
+
+	b := startLoopbackNode(t, bin, dir, "b", tb, ub, ua)
+
+	eventually(t, "the early copy to reach B after discovery", 20*time.Second, func() bool {
+		return b.clip() == token
+	})
+	if strings.Contains(a.logs.String(), token) || strings.Contains(b.logs.String(), token) {
+		t.Fatal("clipboard content appeared in a log")
+	}
+}

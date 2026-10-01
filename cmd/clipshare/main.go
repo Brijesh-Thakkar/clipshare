@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
@@ -126,6 +125,23 @@ func main() {
 	// Only holders of the password can announce themselves as peers.
 	registry.SetAuthenticator(cph.BeaconAuth())
 
+	// A copy made before any peer is known is held and delivered when one
+	// appears, instead of being silently dropped.
+	dispatcher := syncengine.NewDispatcher(
+		func() []string {
+			peers := registry.Peers()
+			addrs := make([]string, 0, len(peers))
+			for _, p := range peers {
+				addrs = append(addrs, p.Addr)
+			}
+			return addrs
+		},
+		newSender(cph, senderID, transport.Send),
+		syncengine.DefaultHoldTTL,
+	)
+	registry.SetOnNewPeer(func(discovery.Peer) { dispatcher.PeerAppeared() })
+	go dispatcher.Run(ctx)
+
 	if err := registry.Start(ctx); err != nil {
 		fatalf("failed to start peer discovery: %v", err)
 	}
@@ -174,15 +190,6 @@ func main() {
 	// Start the local clipboard watcher.
 	go func() {
 		err := engine.StartWatcher(ctx, func(item clipboard.Item) {
-			peers := registry.Peers()
-
-			if len(peers) == 0 {
-				return
-			}
-
-			// Encrypt the clipboard payload exactly once before the
-			// fan-out begins. Every peer receives the same authenticated
-			// ciphertext.
 			if int64(len(item.Data)) > cfg.MaxPayloadSize {
 				slog.Warn(
 					"clipboard item exceeds max-payload-size; not sending",
@@ -192,48 +199,9 @@ func main() {
 				return
 			}
 
-			encryptedData, err := cph.Encrypt(item.Data, senderID, string(item.Format))
-			if err != nil {
-				slog.Error("failed to encrypt clipboard item", "err", err)
-				return
-			}
-
-			item.Data = encryptedData
-
-			slog.Debug("sending encrypted clipboard item", "bytes", len(item.Data), "peers", len(peers))
-
-			var wg sync.WaitGroup
-
-			for _, peer := range peers {
-				peer := peer
-
-				wg.Add(1)
-
-				go func() {
-					defer wg.Done()
-
-					start := time.Now()
-
-					if err := transport.Send(
-						ctx,
-						peer.Addr,
-						item,
-					); err != nil {
-						// A peer may temporarily be unavailable.
-						// Log the failure instead of terminating the
-						// clipboard watcher.
-						if ctx.Err() == nil {
-							slog.Warn("failed to send clipboard", "peer", peer.Addr, "err", err)
-						}
-
-						return
-					}
-
-					slog.Debug("sent encrypted clipboard item", "bytes", len(item.Data), "peer", peer.Addr, "took", time.Since(start))
-				}()
-			}
-
-			wg.Wait()
+			// Sends now if any peer is reachable; otherwise holds the item
+			// (bounded, latest only) and sends it when a peer appears.
+			dispatcher.OnLocalChange(ctx, item)
 		})
 
 		errCh <- err

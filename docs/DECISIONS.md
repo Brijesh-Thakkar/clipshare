@@ -849,6 +849,51 @@ local history, against the "never amend" rule's spirit but not published history
 
 ---
 
+## 2026-10-01 — M2.5.2 Early copies: hold the latest undelivered item, deliver on discovery
+
+**Bug (reproduced end to end before any change):** the engine reports a local copy exactly once
+(it records the hash so polling does not loop). If that happens when no peer is known yet, the
+watcher callback found zero peers and returned, so the item was gone for good: copy on A, bring up B,
+and B never receives it, even 20 s later (process-level test failed). User-visible symptom: copy,
+switch machines, nothing there, no indication why. Also hit on startup (peers are announced every
+3 s) and after a network drop (entries expire after 10 s).
+**Options:** (a) a short bounded *retry loop* in the sender; (b) hold the most recent undelivered
+item and deliver it on peer discovery (chosen); (c) a queue of items.
+**Why (b):** retries poll blindly, wait the full interval after a peer appears, and need an
+arbitrary count/interval; discovery already knows the exact moment a peer appears, so we act then.
+(c) is wrong semantically: a newer copy *replaces* the older one in the user's clipboard, so older
+items are not wanted, and a queue is the unbounded structure you ruled out.
+**Answers to the design questions:**
+- *What if no peer ever appears / how long to hold?* **30 s** (`DefaultHoldTTL`), then the item is
+  dropped (debug-logged, metadata only). Chosen to cover the real races (daemon just started,
+  network just returned: peers appear within seconds) while not keeping clipboard data in memory
+  for something nobody asked us to remember; it is a judgement call, not a measurement. Expiry is
+  checked lazily (on the next flush/copy), so one dropped item can sit in memory until the next event;
+  it is the same data the OS clipboard already holds.
+- *What if several items are copied before discovery?* One slot, **latest wins**: each copy replaces
+  the held one. Memory is bounded to one item (already capped by `-max-payload-size`).
+- *When is the item cleared?* When it reaches **at least one peer** (not "attempted"): if peers are
+  listed but all unreachable (stale table entry, peer just went down) it is held too. Peers that
+  appear *later* than the first successful delivery do not receive it (that would be "sync the current
+  clipboard to every newcomer", a different feature with different privacy implications).
+- *Ordering:* holding and sending share one lock, so a flush of an old held item can never be
+  delivered after a newer copy (stress-tested under `-race`); the newest copy always wins at the peer.
+- *Encryption:* items are held in plaintext in memory only and encrypted at send time, so the message
+  timestamp is fresh (it matters with the 60 s replay window). Never logged.
+**Mechanics:** `Registry.SetOnNewPeer` fires (outside the registry lock) when an address first appears,
+reappears after expiry, or restarts; it only signals a channel, and `Dispatcher.Run` does the network
+send on its own goroutine so beacon processing is never blocked behind a 5 s dial. The fan-out moved
+into a small testable `newSender`. Reproduced-first process test + 14 unit tests; mutation-checked
+(disabling the hold fails six unit tests and the process test).
+**Known limitation:** the engine's de-duplication still applies. If a held item EXPIRES and the user
+later copies *identical* text again, polling cannot tell that from "unchanged", so it is not re-sent;
+copy something different or re-copy after a change. Detecting a new copy of identical content would
+need X11 selection-owner change events, not polling. Documented rather than worked around, because
+resetting the dedupe would turn the bounded hold into "re-send whatever is on the clipboard whenever a
+peer appears", which is unbounded in staleness.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a
@@ -864,5 +909,5 @@ local history, against the "never amend" rule's spirit but not published history
   a broken `-bcast` value fails silently.
 - ~~Duplicate sends after a peer restarts~~ — fixed in M2.5.3.
 - **No sd_notify.** The unit uses `Type=exec`; `systemctl start` returns once the process has exec'd, not once it is listening. Implementing `READY=1` is a few lines and would let dependants wait properly.
-- **Copies made before first discovery are silently lost.** The watcher records the clipboard hash, finds zero peers and drops the item; it is never retried when a peer appears. Surfaced by the netns harness. Fix options: keep the latest unsent item and flush on first peer, or log a debug line when dropping.
+- ~~Copies made before first discovery are silently lost~~ — fixed in M2.5.2.
 - `transport.Server` handler does not receive the remote address, so "Received/rejected" logs cannot name the peer.

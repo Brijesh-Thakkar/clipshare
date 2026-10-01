@@ -449,6 +449,90 @@ config; (4) max payload default disagrees three ways (none/1 MiB/10 MiB).
 
 ---
 
+## 2026-10-01 — M1.5-config: wiring pkg/config and reconciling the flag set
+
+**Precedence.** `defaults < YAML < explicitly passed flags`. "Explicitly passed" is
+computed with `flag.FlagSet.Visit` (only flags present on the command line), not by
+comparing values to defaults. Why it matters: Go's flag package gives every flag a
+value even when unset, so comparing to zero/default would either let an unset flag
+clobber the YAML value or make `-interval 0s` indistinguishable from "not given".
+Tests cover both directions, including "a flag set to its own default still beats
+YAML" and "explicit zero values fail validation instead of being ignored", and were
+mutation-checked (treating every flag as set, or none, fails 10+ cases).
+
+**Which flags ship (decision per flag):**
+- `-config`: **ships.** The systemd unit (M2) needs a config path, and the package
+  already supports it. Default location: `$XDG_CONFIG_HOME/clipshare/config.yaml`
+  (absolute values only, per the XDG spec) else `~/.config/clipshare/config.yaml`.
+  Absent default file = run on defaults; absent *explicit* file = error.
+- `-max-payload-size`: **ships, and is now real.** It was a documented flag and a
+  config field that nothing read. It now (a) makes the sender skip items above it
+  with a warning and (b) sets the receiver's frame limit (`+4 KiB` headroom for
+  the header/envelope). Bounded by the 10 MiB wire ceiling less headroom, because a
+  larger value could never be sent. Default = that maximum, preserving what earlier
+  versions effectively did (one test pinned a never-enforced 1 MiB default; it was
+  changed in its own commit with the reason). Lower it to make a hostile or
+  careless peer less costly to us.
+- `-log-level`: **ships, and is now real.** Shipping a flag that changes nothing
+  would repeat the README's mistake. `log/slog` with a text handler is installed as
+  the process default; `slog.SetDefault` also redirects the standard `log` package at
+  INFO, so existing `log.Printf` lines keep working and are filtered together with the
+  new `slog.Debug/Warn/Error` calls. Per-message lines (received/decrypted/sent) moved
+  to debug; rejections and send failures are warn; default `info` is quiet for a
+  daemon that fires on every copy. This is also the groundwork for journald in M2.
+  The log-leak tripwire test now also covers `slog.*` calls, and the daemon process
+  test runs at `debug` (the most verbose level) to prove nothing leaks there either.
+- `-listen`: **no longer required**; defaults to `:9090`, which is what the README
+  and config package always documented. Relaxing a required flag cannot break an
+  existing command line. Note `:9090` binds all interfaces, exactly as passing it
+  explicitly always did.
+- `-bcast`, `-bcast-listen`, `-interval`: unchanged names and defaults (the code's
+  values `…:9999` and `500ms` win; the README's 9091/250ms were wrong).
+- `-password-file` / `-password`: unchanged, deliberately outside `config.Config`.
+- **Nothing was removed.** No flag people may be using was dropped; the only README
+  claims removed are ones that never worked (YAML keys `listen`, `bcast`,
+  `interval`; ports 9091).
+
+**YAML keys.** The package's keys win: `listen_addr`, `bcast_addr`, `bcast_listen`,
+`poll_interval`, `max_payload_size`, `log_level`. The README's keys never worked
+(config was unwired), so nobody can depend on them; aliases were not added.
+
+**Unknown YAML keys are an ERROR.** Alternative: ignore (forward-compatible).
+Rejected because a typo like `bcast_adr` would silently leave a security-relevant
+setting at its default, and there is no older/newer config-skew story yet to protect.
+**Inline secrets** (`password`, `passphrase`, `secret`, `key`, `psk`) are rejected
+with an error that points at `-password-file` and never echoes the value. There is
+deliberately no `password_file` YAML key either: keeping the secret source on the
+command line / unit file keeps the config file free of anything sensitive.
+
+**Validation = network-input rigor.** Ports 1–65535 (port 0 would advertise an
+unreachable address in beacons), UDP sockets IPv4-only (they are `udp4`), broadcast
+host must be an IP literal (no DNS at validation time), TCP listen host is IP or
+hostname, durations/size/levels bounded. Any failure returns *no* config
+(never a half-applied one) and the process exits at startup with the message.
+Empty / comment-only / `---` files mean defaults; multiple documents or a non-map
+root are errors; file ≤ 64 KiB.
+
+**File permissions.** Checked on the opened descriptor: regular file, and refuse
+**world**-writable (whoever can write it controls what we listen on and announce).
+Group-writable is tolerated because 0664 is the default on several distributions
+and a user-private group is harmless; blocking it would be a false-positive
+nuisance. No read-permission check is needed today because the file holds no
+secret, and the secret-key rejection is what keeps it that way — if a sensitive
+field is ever added, add a 0600/owner check at the same time.
+
+**Docs must track the code (process note).** This is the *second* README correction
+this session (first: false Argon2id/zero-trust claims). Both had the same root
+cause: documentation written from the design intent rather than from the code.
+Going forward: (1) any commit that changes a flag, a default, a config key, the wire
+format or a security property updates README and DECISIONS in the same commit or
+the very next one; (2) README claims are derived by reading the code or running
+`clipshare -h`, never from memory; (3) the `TestHelpIsNotAnError` test fails if a
+documented flag disappears from `-h`; M5 should extend that idea to a
+README-vs-flags check in CI.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a
@@ -456,7 +540,7 @@ config; (4) max payload default disagrees three ways (none/1 MiB/10 MiB).
   No replay protection (a captured frame can be replayed forever). Discovery
   is unauthenticated and the peer map is unbounded. Unbounded goroutines per
   inbound connection. All tracked in M1.
-- `pkg/config` is unused by `cmd/clipshare` (see inventory).
+- ~~`pkg/config` is unused by `cmd/clipshare`~~ — fixed in M1.5-config.
 - `pkg/sync` coverage varies between runs (88.1% vs 83.3%), implying
   timing-dependent tests that could flake in CI. Not investigated yet.
 - `pkg/sync.StartWatcher` swallows all clipboard read errors silently, which

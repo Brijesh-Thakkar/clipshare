@@ -119,6 +119,8 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 		"-bcast", "127.0.0.1:9",
 		"-password-file", pwFile,
 		"-interval", "50ms",
+		// debug is the most verbose level: if nothing leaks here, nothing leaks.
+		"-log-level", "debug",
 	)
 	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "FAKE_CLIP_FILE="+clipFile)
 	cmd.Stdout, cmd.Stderr = logs, logs

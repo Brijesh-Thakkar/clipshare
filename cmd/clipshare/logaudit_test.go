@@ -16,7 +16,8 @@ import (
 // holds payload or secret bytes. len(x) is allowed (size is metadata).
 //
 // It is a tripwire, not a proof: it catches the obvious regressions
-// (log.Printf("%s", item.Data)) and forces a reviewer to think when it fires.
+// (log.Printf("%s", item.Data))
+// or the slog equivalents and forces a reviewer to think when it fires.
 func TestNoSensitiveValuesReachLogCalls(t *testing.T) {
 	sensitive := map[string]bool{
 		"Data": true, "data": true, "plaintext": true, "ciphertext": true,
@@ -31,7 +32,7 @@ func TestNoSensitiveValuesReachLogCalls(t *testing.T) {
 			return false
 		}
 		id, ok := sel.X.(*ast.Ident)
-		return ok && id.Name == "log"
+		return ok && (id.Name == "log" || id.Name == "slog")
 	}
 
 	// containsSensitive reports the first sensitive identifier in n that is

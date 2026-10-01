@@ -354,3 +354,27 @@ func TestRuntimeStartupFailureIsRetryable(t *testing.T) {
 		t.Fatalf("reason not shown: %s", out)
 	}
 }
+
+// Under systemd (JOURNAL_STREAM set) every line must carry a syslog priority
+// prefix and no timestamp, so journalctl can filter by level.
+func TestDaemonLogsCarryJournaldPriorities(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	bin := buildDaemon(t, t.TempDir())
+
+	cmd := exec.Command(bin) // no password: fails with an ERROR line
+	cmd.Env = append(os.Environ(), "JOURNAL_STREAM=8:12345", "HOME="+t.TempDir(), "XDG_CONFIG_HOME=")
+	out, _ := cmd.CombinedOutput()
+
+	line := strings.TrimSpace(string(out))
+	if !strings.HasPrefix(line, "<3>") {
+		t.Fatalf("error line lacks the <3> (err) priority prefix: %q", line)
+	}
+	if strings.Contains(line, "time=") {
+		t.Fatalf("journald adds timestamps itself: %q", line)
+	}
+	if !strings.Contains(line, "password is required") {
+		t.Fatalf("message missing: %q", line)
+	}
+}

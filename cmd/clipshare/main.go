@@ -34,7 +34,7 @@ func main() {
 	}
 
 	cfg := opts.cfg
-	setupLogging(cfg.LogLevel, os.Stderr)
+	setupLogging(cfg.LogLevel, os.Stderr, underJournald(os.Getenv))
 
 	pw, err := resolvePassword(opts.password, opts.passwordFile, secret.NewLoader(), os.Stderr)
 	if err != nil {

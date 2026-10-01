@@ -1,0 +1,98 @@
+# ClipShare - LAN clipboard sync (systemd USER service)
+#
+# Install with deployments/systemd/install.sh, or see "Running as a service" in
+# the README. This is deliberately a USER unit, not a system unit: clipboard
+# access goes through xclip, which needs the logged-in user's graphical session
+# (DISPLAY / XAUTHORITY, plus WAYLAND_DISPLAY under XWayland). A system service
+# has none of that and xclip would simply fail.
+#
+# Requires systemd >= 250 (LoadCredential= / %d in user units).
+
+[Unit]
+Description=ClipShare LAN clipboard sync
+Documentation=https://github.com/Brijesh-Thakkar/clipshare
+# Run only while a graphical session exists, and stop with it. The session
+# environment (DISPLAY, XAUTHORITY, ...) is only valid for that session.
+PartOf=graphical-session.target
+After=graphical-session.target
+# Give up after 5 failed starts in a minute rather than looping forever.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# `exec` (not `simple`) so a missing/unexecutable binary is reported as a failed start.
+Type=exec
+
+# xclip needs the session's display (DISPLAY, and XAUTHORITY under XWayland).
+# GNOME imports these into the user manager at login; other desktops must do it
+# (see README). The daemon itself checks DISPLAY and xclip at startup and exits
+# with status 78 and a message that says how to fix it. That check is NOT done
+# in ExecStartPre=, because RestartPreventExitStatus= only looks at the main
+# process: a failing ExecStartPre= would be restarted forever.
+
+# The shared password is passed as a systemd credential: systemd reads the file
+# and exposes it to this service only, as a 0400 file under %d
+# ($CREDENTIALS_DIRECTORY). It never appears on the command line (ps), in the
+# environment (`systemctl show`), or in this unit file.
+LoadCredential=password:%h/.config/clipshare/password
+ExecStart=%h/.local/bin/clipshare -password-file %d/password
+# Optional settings live in ~/.config/clipshare/config.yaml (see README);
+# the daemon reads it from there by default. Never put the password in it.
+
+Restart=on-failure
+RestartSec=5
+# 78 = the daemon's EX_CONFIG (bad flag/config, unusable password, no DISPLAY or
+# xclip) and 243 = systemd could not load the credential (missing/unreadable
+# password file). Restarting cannot fix either; a human has to. (Runtime
+# failures such as a busy port exit 1 and are retried.)
+RestartPreventExitStatus=78 243
+
+SyslogIdentifier=clipshare
+# Core dumps could contain the password or clipboard contents.
+LimitCORE=0
+UMask=0077
+
+# --- sandboxing -----------------------------------------------------------
+# Verified by deployments/systemd/systemd-test.sh against a real X server:
+#  * NoNewPrivileges and the seccomp-based options (MemoryDenyWriteExecute,
+#    RestrictAddressFamilies, RestrictNamespaces, RestrictRealtime,
+#    RestrictSUIDSGID, LockPersonality, SystemCallArchitectures) are ENFORCED and
+#    clipboard sync works in both directions with all of them on.
+#  * ProtectSystem=, ProtectHome=, ProtectProc=, ProcSubset=, ProtectHostname=,
+#    ProtectKernelTunables=, ProtectControlGroups= need a mount namespace. A user
+#    manager can only create one if unprivileged user namespaces are allowed; on
+#    systems that forbid them (e.g. Ubuntu 24.04+ with AppArmor's
+#    kernel.apparmor_restrict_unprivileged_userns=1) systemd accepts these
+#    directives and then SILENTLY IGNORES them. Where they do apply, the daemon
+#    only needs read access (binary, config, X socket, credential), which the test
+#    checks by running it under a read-only root and home (bubblewrap emulation).
+#    If the service ever fails with 226/NAMESPACE, add a drop-in
+#    (`systemctl --user edit clipshare`) setting ProtectSystem=no, ProtectHome=no.
+#
+# Deliberately NOT set, because a USER manager cannot apply them and the unit
+# would fail to start with status 218/CAPABILITIES (verified on systemd 259):
+#   ProtectKernelModules=  ProtectKernelLogs=  ProtectClock=
+#   CapabilityBoundingSet=  PrivateDevices=
+# They would be no-ops here anyway: an unprivileged user process has none of
+# those capabilities. Also not set: PrivateTmp= (it can hide the X server's
+# /tmp/.X11-unix socket on pure-Xorg setups, which would break clipboard access).
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Read-only so ~/.config/clipshare/config.yaml and the binary stay readable.
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+KeyringMode=private
+
+[Install]
+WantedBy=graphical-session.target

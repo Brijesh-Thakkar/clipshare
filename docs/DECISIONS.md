@@ -545,6 +545,22 @@ Side effect to know: at `warn`/`error` the info lines "listening on…" and
 
 ---
 
+## 2026-10-01 — LICENSE added (MIT, resolves an old README gap)
+
+The README claimed MIT and linked `LICENSE`, but no such file existed (listed
+in the M0 inventory, gap 8, and in Deferred findings). Without a license file
+the code is legally "all rights reserved" regardless of the badge, so nobody
+could lawfully reuse it. Added the standard MIT text, "Copyright (c) 2026
+Brijesh Thakkar", as instructed. The README link `[LICENSE](LICENSE)` is a
+relative link to a now-tracked file in the repo root, which GitHub resolves. The
+Deferred-findings bullet for this was removed as fixed; the inventory entry
+above is historical and left untouched (this log is append-only).
+Note: dependencies keep their own licenses (golang.org/x/*: BSD-3-Clause;
+gopkg.in/yaml.v3: MIT/Apache-2.0); none require action for MIT distribution
+of this source, but a binary-release process should ship their notices (M5).
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a
@@ -559,5 +575,4 @@ Side effect to know: at `warn`/`error` the info lines "listening on…" and
   makes a broken xclip invisible to the user.
 - `sendBeacon` re-resolves the broadcast address every 3s and ignores errors;
   a broken `-bcast` value fails silently.
-- README references a nonexistent LICENSE file.
 - `transport.Server` handler does not receive the remote address, so "Received/rejected" logs cannot name the peer.

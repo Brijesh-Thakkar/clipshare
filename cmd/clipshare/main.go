@@ -8,6 +8,7 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
 	"sync"
 	"syscall"
@@ -35,6 +36,10 @@ func main() {
 
 	cfg := opts.cfg
 	setupLogging(cfg.LogLevel, os.Stderr, underJournald(os.Getenv))
+
+	if err := checkClipboardPrereqs(os.Getenv, exec.LookPath); err != nil {
+		fatalConfig("%v", err)
+	}
 
 	pw, err := resolvePassword(opts.password, opts.passwordFile, secret.NewLoader(), os.Stderr)
 	if err != nil {

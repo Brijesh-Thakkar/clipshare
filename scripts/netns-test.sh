@@ -159,13 +159,13 @@ start_daemon() {
   local ns="$1" name="$2" bcast="$3" bin="$4" style="$5"
   : > "$TMP/clip-$name"
   if [ "$style" = new ]; then
-    ip netns exec "$ns" env "PATH=$TMP/fakebin:$PATH" "FAKE_CLIP_FILE=$TMP/clip-$name" \
+    ip netns exec "$ns" env "PATH=$TMP/fakebin:$PATH" "DISPLAY=:fake" "FAKE_CLIP_FILE=$TMP/clip-$name" \
       "$bin" -listen ":${TCP_PORT}" -bcast "$bcast" -bcast-listen ":${UDP_PORT}" \
       -password-file "$TMP/secret" -interval 200ms -log-level debug \
       > "$TMP/$name.log" 2>&1 &
   else
     # Pre-fix daemon: original flag set, password on the command line.
-    ip netns exec "$ns" env "PATH=$TMP/fakebin:$PATH" "FAKE_CLIP_FILE=$TMP/clip-$name" \
+    ip netns exec "$ns" env "PATH=$TMP/fakebin:$PATH" "DISPLAY=:fake" "FAKE_CLIP_FILE=$TMP/clip-$name" \
       "$bin" -listen ":${TCP_PORT}" -bcast "$bcast" -bcast-listen ":${UDP_PORT}" \
       -password "$PASSWORD" -interval 200ms \
       > "$TMP/$name.log" 2>&1 &

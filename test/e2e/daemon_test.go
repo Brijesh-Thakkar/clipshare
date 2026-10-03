@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/transport"
 )
 
@@ -167,57 +169,88 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	format := string(clipboard.FormatText)
 	sender := clipcrypto.SenderID{9, 9, 9}
 
+	// Everything below waits for OBSERVED EVENTS in the daemon's log, never for a
+	// fixed time. An assertion of absence ("the clipboard was not changed") is only
+	// meaningful after the input has been seen to be processed and rejected, so each
+	// hostile input has a barrier: the next one is not sent until its outcome has
+	// been logged.
+	count := func(sub string) int { return strings.Count(logs.String(), sub) }
+	const (
+		logDropped = "dropped invalid frame"                 // transport: malformed/oversized/short frame
+		logRejects = "rejected incoming clipboard message"   // crypto: bad password/version/replay/stale
+		logApplyEr = "failed to apply remote clipboard item" // authentic, but the clipboard refused it
+		logReplay  = "replayed message rejected"             // crypto: ErrReplay
+		logSending = "sending encrypted clipboard item"      // dispatcher reached a peer
+	)
+	outcomes := func() int { return count(logDropped) + count(logRejects) + count(logApplyEr) }
+	processed := 0
+	barrier := func(what string) {
+		t.Helper()
+		processed++
+		want := processed
+		eventually(t, "the daemon to process and report: "+what, 10*time.Second, func() bool { return outcomes() >= want })
+		assertAlive(what)
+	}
+
 	// --- hostile TCP input -------------------------------------------------
-	raw := func(b []byte, closeEarly bool) {
+	var huge [5]byte
+	binary.BigEndian.PutUint32(huge[:4], 0xFFFFFFFF)
+	huge[4] = 1
+	for i, b := range [][]byte{
+		{},                               // connect + disconnect            -> dropped frame
+		{0x00, 0x00},                     // truncated length                -> dropped frame
+		{0, 0, 0, 0},                     // zero length                     -> dropped frame
+		{0, 0, 0, 1, 1},                  // frame with no data              -> reaches crypto, rejected
+		{0, 0, 0, 9, 1, 'a', 'b'},        // disconnect mid-message          -> dropped frame
+		huge[:],                          // 4 GiB claim                     -> dropped frame
+		[]byte("GET / HTTP/1.1\r\n\r\n"), // wrong protocol                  -> dropped frame
+	} {
 		c, err := net.Dial("tcp", tcpAddr)
 		if err != nil {
 			t.Fatalf("dial: %v", err)
 		}
 		_, _ = c.Write(b)
-		if closeEarly {
-			c.Close()
-			return
-		}
-		_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		_, _ = c.Read(make([]byte, 1))
 		c.Close()
+		barrier(fmt.Sprintf("malformed TCP input #%d", i))
 	}
-	var huge [5]byte
-	binary.BigEndian.PutUint32(huge[:4], 0xFFFFFFFF)
-	huge[4] = 1
-	for _, b := range [][]byte{
-		{},                               // connect + disconnect
-		{0x00, 0x00},                     // truncated length
-		{0, 0, 0, 0},                     // zero length
-		{0, 0, 0, 1, 1},                  // zero-length payload (format only)
-		{0, 0, 0, 9, 1, 'a', 'b'},        // disconnect mid-message
-		huge[:],                          // 4 GiB claim
-		[]byte("GET / HTTP/1.1\r\n\r\n"), // wrong protocol
-	} {
-		raw(b, true)
-	}
-	assertAlive("malformed TCP frames")
 
-	// Well-formed frame, but encrypted with the WRONG password.
-	wrong, _ := bad.Encrypt([]byte(secretPayload+"-wrong"), sender, format)
-	if err := send(clipboard.Item{Data: wrong, Format: clipboard.FormatText}); err != nil {
-		t.Fatalf("send: %v", err)
+	// Well-formed frames that must fail in the crypto layer.
+	wrong, _ := bad.Encrypt([]byte(secretPayload+"-wrong"), sender, format) // WRONG password
+	for name, data := range map[string][]byte{
+		"wrong-password message": wrong,
+		"garbage ciphertext":     bytes.Repeat([]byte{0xAB}, 64),
+		"v1-style message":       bytes.Repeat([]byte{0x01}, 40),
+	} {
+		if err := send(clipboard.Item{Data: data, Format: clipboard.FormatText}); err != nil {
+			t.Fatalf("send %s: %v", name, err)
+		}
+		barrier(name)
 	}
-	// Well-formed frame whose ciphertext is garbage.
-	if err := send(clipboard.Item{Data: bytes.Repeat([]byte{0xAB}, 64), Format: clipboard.FormatText}); err != nil {
-		t.Fatalf("send: %v", err)
-	}
-	// A v1-style peer (no version byte / older scheme).
-	if err := send(clipboard.Item{Data: bytes.Repeat([]byte{0x01}, 40), Format: clipboard.FormatText}); err != nil {
-		t.Fatalf("send: %v", err)
-	}
-	// Authentic message with an empty plaintext.
+
+	// Authentic message with an empty plaintext: authenticates, then the clipboard refuses it.
 	empty, _ := good.Encrypt(nil, sender, format)
 	if err := send(clipboard.Item{Data: empty, Format: clipboard.FormatText}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
+	barrier("authentic empty message")
 
-	// --- hostile UDP input ---------------------------------------------------
+	// Every input was processed; now the absences mean something. Exactly 6 frames were
+	// malformed, 4 messages were rejected by crypto (the 1-byte frame + 3 bad ones), and
+	// the empty one failed to apply.
+	if got := count(logDropped); got != 6 {
+		t.Fatalf("dropped-frame events = %d, want 6", got)
+	}
+	if got := count(logRejects); got != 4 {
+		t.Fatalf("crypto rejections = %d, want 4", got)
+	}
+	if got := count(logApplyEr); got != 1 {
+		t.Fatalf("apply failures = %d, want 1", got)
+	}
+	if got := clip(); got != "" {
+		t.Fatalf("hostile input changed the clipboard: %q", got)
+	}
+
+	// --- hostile UDP input, then a GENUINE peer as an ordering barrier ---------
 	u, err := net.Dial("udp", udpAddr)
 	if err != nil {
 		t.Fatal(err)
@@ -230,11 +263,67 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	}
 	u.Close()
 
-	time.Sleep(200 * time.Millisecond)
-	assertAlive("bad-password, garbage and malformed-beacon input")
-	if got := clip(); got != "" {
-		t.Fatalf("hostile input changed the clipboard: %q", got)
+	// A real, correctly signed peer starts announcing only AFTER the hostile datagrams
+	// were sent. The daemon reads one UDP socket in order, so it can register this peer
+	// only after it has processed every hostile datagram before it.
+	peerLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer peerLn.Close()
+	peerGot := make(chan struct{}, 8)
+	go func() {
+		for {
+			c, err := peerLn.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, c)
+			c.Close()
+			peerGot <- struct{}{}
+		}
+	}()
+
+	peerCtx, stopPeer := context.WithCancel(context.Background())
+	defer stopPeer()
+	peerReg := discovery.NewRegistry("genuine-test-peer", peerLn.Addr().String(),
+		fmt.Sprintf("127.0.0.1:%d", freeUDPPort(t)), udpAddr)
+	peerReg.SetAuthenticator(good.BeaconAuth())
+	if err := peerReg.Start(peerCtx); err != nil {
+		t.Fatal(err)
+	}
+	defer peerReg.Close()
+
+	// Prove the genuine peer was registered: a local copy is now sent to exactly ONE peer.
+	// Had any forged beacon (127.0.0.1:1, unsigned) been accepted it would say peers=2.
+	if err := os.WriteFile(clipFile, []byte("local copy to trigger a send"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the daemon to send to the genuine peer", 15*time.Second, func() bool {
+		return count(logSending) >= 1
+	})
+	select {
+	case <-peerGot:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the daemon never connected to the genuine peer")
+	}
+	sawOne := false
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if !strings.Contains(line, logSending) {
+			continue
+		}
+		sawOne = sawOne || strings.Contains(line, "peers=1")
+		if strings.Contains(line, "peers=2") {
+			t.Fatalf("a forged beacon was registered as a second peer: %s", line)
+		}
+	}
+	if !sawOne {
+		t.Fatalf("expected a send to exactly one peer; logs:\n%s", logs.String())
+	}
+	if strings.Contains(logs.String(), "peer=127.0.0.1:1 ") {
+		t.Fatalf("the daemon tried to send to the forged peer 127.0.0.1:1")
+	}
+	assertAlive("hostile UDP input")
 
 	// --- the daemon still serves a legitimate peer ---------------------------
 	legit, _ := good.Encrypt([]byte(secretPayload), sender, format)
@@ -243,16 +332,30 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	}
 	eventually(t, "legit message applied", 3*time.Second, func() bool { return clip() == secretPayload })
 
-	// --- replay: same captured bytes again must NOT be re-applied -------------
-	if err := os.WriteFile(clipFile, []byte("user copied something else"), 0o600); err != nil {
+	// --- replay: the same captured bytes again must NOT be re-applied ---------
+	// 1. A local copy, observed by the daemon's watcher (it sends it to the peer), so the
+	//    daemon's own state is "the user copied something else".
+	const userCopy = "user copied something else"
+	sendsBefore := count(logSending)
+	if err := os.WriteFile(clipFile, []byte(userCopy), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond)
+	eventually(t, "the daemon to notice the user's new copy", 10*time.Second, func() bool {
+		return count(logSending) > sendsBefore
+	})
+
+	// 2. Deliver the captured frame again and wait for the daemon to REPORT the replay
+	//    rejection. Only that observed event proves the frame was processed and refused;
+	//    a fixed sleep followed by "the clipboard is unchanged" would also pass if the
+	//    frame had not been looked at yet.
+	replaysBefore := count(logReplay)
 	if err := send(clipboard.Item{Data: legit, Format: clipboard.FormatText}); err != nil {
 		t.Fatalf("send replay: %v", err)
 	}
-	time.Sleep(400 * time.Millisecond)
-	if got := clip(); got != "user copied something else" {
+	eventually(t, "the replayed frame to be rejected", 10*time.Second, func() bool {
+		return count(logReplay) > replaysBefore
+	})
+	if got := clip(); got != userCopy {
 		t.Fatalf("REPLAY SUCCEEDED: clipboard overwritten with %q", got)
 	}
 	assertAlive("replay")

@@ -100,3 +100,28 @@ func TestRequestToNobodyFails(t *testing.T) {
 		t.Fatal("expected a dial error")
 	}
 }
+
+// The single-reply rule is checked with the requester's connection still open: if it were closed first,
+// a second write could fail for the wrong reason and the rule would look enforced when it is not.
+func TestOnlyOneReplyPerConnection(t *testing.T) {
+	second := make(chan error, 1)
+	addr, _ := replyServer(t, func(_ net.Addr, _ protocol.Message, reply Replier) {
+		_ = reply(msg(protocol.TypeData, []byte("one")))
+		second <- reply(msg(protocol.TypeData, []byte("two")))
+	})
+
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := protocol.WriteMessage(c, msg(protocol.TypeFetch, []byte("x"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := protocol.ReadMessage(c, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; err == nil {
+		t.Fatal("a second reply was written")
+	}
+}

@@ -373,6 +373,16 @@ func (e *Engine) OnRemoteItem(ctx context.Context, item clipboard.Item) error {
 	return err
 }
 
+// Newer reports whether an item copied as meta by node from would be applied by ApplyRemote right now,
+// i.e. it is newer than the newest copy this node knows about. Debounced pull asks before fetching, so an
+// item that would be ignored anyway is never transferred.
+func (e *Engine) Newer(from [8]byte, meta Meta) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return !e.hasCur || newStamp(from, meta).after(e.cur)
+}
+
 // ApplyRemote receives a clipboard item from a remote network peer
 // and applies it to the local clipboard without triggering a sync loop, unless this node already holds a
 // newer copy (see stamp), in which case it is ignored and Superseded is returned.

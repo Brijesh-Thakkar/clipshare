@@ -187,13 +187,9 @@ func main() {
 			}
 			return addrs
 		},
-		newSender(
-			func(item clipboard.Item, meta syncengine.Meta) (protocol.Message, error) {
-				// The copy time is when the user copied, even if the item was held before sending.
-				return wire.SealItem(cph, senderID, item, wire.CopyMeta{CopiedAt: meta.CopiedAt, Seq: meta.Seq})
-			},
-			transport.Send,
-		),
+		// Inline for small items, a ref for large ones; the copy time is when the user copied, even if the
+		// item was held before sending.
+		newSender(pulls.seal, transport.Send),
 		syncengine.DefaultHoldTTL,
 	)
 	registry.SetOnNewPeer(func(discovery.Peer) { dispatcher.PeerAppeared() })

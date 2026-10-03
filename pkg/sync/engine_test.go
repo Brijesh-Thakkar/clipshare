@@ -31,10 +31,6 @@ func (f *fakeClipboard) Read(
 		return clipboard.Item{}, err
 	}
 
-	if format != clipboard.FormatText {
-		return clipboard.Item{}, clipboard.ErrUnsupported
-	}
-
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -42,10 +38,23 @@ func (f *fakeClipboard) Read(
 		return clipboard.Item{}, clipboard.ErrEmpty
 	}
 
+	if format != f.item.Format {
+		return clipboard.Item{}, clipboard.ErrUnsupported
+	}
+
 	return clipboard.Item{
 		Data:   append([]byte(nil), f.item.Data...),
 		Format: f.item.Format,
 	}, nil
+}
+
+func (f *fakeClipboard) Formats(context.Context) ([]clipboard.Format, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.item.Data) == 0 {
+		return nil, clipboard.ErrEmpty
+	}
+	return []clipboard.Format{f.item.Format}, nil
 }
 
 func (f *fakeClipboard) Write(
@@ -56,7 +65,7 @@ func (f *fakeClipboard) Write(
 		return err
 	}
 
-	if item.Format != clipboard.FormatText {
+	if !item.Format.Supported() {
 		return clipboard.ErrUnsupported
 	}
 
@@ -159,6 +168,10 @@ func (b *blockingClipboard) Read(ctx context.Context, _ clipboard.Format) (clipb
 	return clipboard.Item{}, ctx.Err()
 }
 
+func (b *blockingClipboard) Formats(context.Context) ([]clipboard.Format, error) {
+	return []clipboard.Format{clipboard.FormatText}, nil
+}
+
 func (b *blockingClipboard) Write(context.Context, clipboard.Item) error { return nil }
 
 // flakyClipboard fails the first n reads with a transient error, then behaves
@@ -177,6 +190,10 @@ func (f *flakyClipboard) Read(context.Context, clipboard.Format) (clipboard.Item
 		return clipboard.Item{}, errors.New("transient clipboard error")
 	}
 	return f.item, nil
+}
+
+func (f *flakyClipboard) Formats(context.Context) ([]clipboard.Format, error) {
+	return []clipboard.Format{clipboard.FormatText}, nil
 }
 
 func (f *flakyClipboard) Write(context.Context, clipboard.Item) error { return nil }
@@ -430,6 +447,10 @@ func (f *failingClipboard) Read(
 	return clipboard.Item{}, f.err
 }
 
+func (f *failingClipboard) Formats(context.Context) ([]clipboard.Format, error) {
+	return []clipboard.Format{clipboard.FormatText}, nil
+}
+
 func (f *failingClipboard) Write(
 	ctx context.Context,
 	item clipboard.Item,
@@ -498,4 +519,35 @@ func TestStartWatcherRejectsBadConfiguration(t *testing.T) {
 	if err := NewEngine(&fakeClipboard{}, time.Second).StartWatcher(ctx, nil); err == nil {
 		t.Error("nil callback accepted")
 	}
+}
+
+// The engine moves bytes labelled with a format; it does not care which. An image is delivered
+// as an image, and identical bytes under a different format are a different item.
+func TestEngineIsFormatAgnostic(t *testing.T) {
+	board := &fakeClipboard{}
+	engine := NewEngine(board, time.Hour)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tk, received, done := startWatcher(t, engine, ctx)
+
+	png := clipboard.Item{Data: []byte("\x89PNG-bytes"), Format: clipboard.FormatPNG}
+	if err := board.Write(ctx, png); err != nil {
+		t.Fatal(err)
+	}
+	tk.tick(t)
+	if got := mustReceive(t, received, "png item"); got.Format != clipboard.FormatPNG || !bytes.Equal(got.Data, png.Data) {
+		t.Fatalf("got %+v", got)
+	}
+
+	// Same bytes, different format: a NEW item, not a duplicate.
+	if err := board.Write(ctx, clipboard.Item{Data: png.Data, Format: clipboard.FormatText}); err != nil {
+		t.Fatal(err)
+	}
+	tk.tick(t)
+	if got := mustReceive(t, received, "same bytes as text"); got.Format != clipboard.FormatText {
+		t.Fatalf("got %+v", got)
+	}
+
+	stopWatcher(t, cancel, done)
 }

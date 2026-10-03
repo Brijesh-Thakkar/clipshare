@@ -23,6 +23,11 @@ type Engine struct {
 	board    clipboard.Clipboard
 	interval time.Duration
 
+	// prefer lists the formats to sync, best first. The engine reads the first one the
+	// clipboard currently offers. It never looks inside the content or branches on what a
+	// format means: it moves bytes labelled with a format.
+	prefer []clipboard.Format
+
 	// newTicker creates the polling tick source. It is time.NewTicker in
 	// production; tests replace it with a manually driven channel so the
 	// watcher can be stepped deterministically instead of with sleeps.
@@ -49,7 +54,52 @@ func NewEngine(
 		board:     board,
 		interval:  pollInterval,
 		newTicker: realTicker,
+		prefer:    []clipboard.Format{clipboard.FormatPNG, clipboard.FormatText},
 	}
+}
+
+// SetPreference sets which formats are synchronised and in what order of preference. It must be
+// called before StartWatcher. Formats this build cannot carry are ignored.
+func (e *Engine) SetPreference(formats ...clipboard.Format) {
+	e.prefer = append([]clipboard.Format(nil), formats...)
+}
+
+// readCurrent reads the clipboard in the most preferred format it offers. It asks the backend
+// WHICH formats are present first (cheap), so it never attempts a read for something that is not
+// there, and returns clipboard.ErrEmpty when nothing we sync is available.
+func (e *Engine) readCurrent(ctx context.Context) (clipboard.Item, error) {
+	available, err := e.board.Formats(ctx)
+	if err != nil {
+		return clipboard.Item{}, err
+	}
+
+	for _, want := range e.prefer {
+		if !want.Supported() {
+			continue
+		}
+
+		for _, have := range available {
+			if have == want {
+				return e.board.Read(ctx, want)
+			}
+		}
+	}
+
+	return clipboard.Item{}, clipboard.ErrEmpty
+}
+
+// hashItem identifies an item by format AND content, so identical bytes labelled with two
+// different formats are different items. Hashing is incremental: no copy of the payload is made.
+func hashItem(item clipboard.Item) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(item.Format))
+	h.Write([]byte{0})
+	h.Write(item.Data)
+
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+
+	return sum
 }
 
 // StartWatcher polls the local clipboard at e.interval until ctx is
@@ -83,7 +133,7 @@ func (e *Engine) StartWatcher(
 			return nil
 
 		case <-ticks:
-			item, err := e.board.Read(ctx, clipboard.FormatText)
+			item, err := e.readCurrent(ctx)
 			if err != nil {
 				// A temporary clipboard error should not terminate the
 				// synchronization daemon. The next tick will retry.
@@ -94,7 +144,7 @@ func (e *Engine) StartWatcher(
 				continue
 			}
 
-			hash := sha256.Sum256(item.Data)
+			hash := hashItem(item)
 
 			if !e.shouldProcess(hash) {
 				continue
@@ -161,7 +211,7 @@ func (e *Engine) OnRemoteItem(
 		return errors.New("clipboard must not be nil")
 	}
 
-	hash := sha256.Sum256(item.Data)
+	hash := hashItem(item)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()

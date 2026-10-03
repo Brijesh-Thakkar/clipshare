@@ -119,6 +119,7 @@ ucmd daemon-reload
 cat > "$TMP/fakebin/xclip" <<'EOF'
 #!/bin/sh
 case "$*" in
+  *TARGETS*) [ -s "$FAKE_CLIP_FILE" ] || exit 1; echo UTF8_STRING ;;
   *" -o"*) [ -s "$FAKE_CLIP_FILE" ] || exit 1; cat "$FAKE_CLIP_FILE" ;;
   *" -i"*) cat > "$FAKE_CLIP_FILE.tmp" && mv "$FAKE_CLIP_FILE.tmp" "$FAKE_CLIP_FILE" ;;
 esac

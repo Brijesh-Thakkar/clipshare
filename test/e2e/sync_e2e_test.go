@@ -55,6 +55,15 @@ func (m *mockClipboard) Read(
 	}, nil
 }
 
+func (m *mockClipboard) Formats(context.Context) ([]clipboard.Format, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.item.Data) == 0 {
+		return nil, clipboard.ErrEmpty
+	}
+	return []clipboard.Format{m.item.Format}, nil
+}
+
 func (m *mockClipboard) Write(
 	ctx context.Context,
 	item clipboard.Item,

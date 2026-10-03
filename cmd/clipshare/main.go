@@ -93,13 +93,20 @@ func main() {
 	log.Printf("clipshare node ID: %s", nodeID)
 
 	// Initialize the native OS clipboard implementation.
-	board := &x11.Clipboard{}
+	// MaxBytes bounds what one clipboard read will accept, so an enormous selection is refused
+	// rather than buffered.
+	board := &x11.Clipboard{MaxBytes: cfg.MaxPayloadSize}
 
 	// Initialize the synchronization engine.
 	engine := syncengine.NewEngine(
 		board,
 		cfg.PollInterval,
 	)
+
+	// "auto": use the windowing system's change events when the backend offers them (idle cost
+	// ~0, and re-copying identical content is seen); the engine falls back to polling by itself if
+	// they are unavailable. "xclip": always poll.
+	engine.SetEvents(cfg.ClipboardBackend == config.BackendAuto)
 
 	// Initialize and bind the TCP server FIRST.
 	//

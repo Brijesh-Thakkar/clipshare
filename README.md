@@ -291,6 +291,7 @@ authoritative flag list.
 | `-interval` | `poll_interval` | `500ms` | How often the local clipboard is checked (50ms to 1h) |
 | `-max-payload-size` | `max_payload_size` | `10481664` | Largest clipboard item, in bytes, that is sent or accepted (1 to 10481664: the wire format's 10 MiB frame limit less headroom) |
 | `-log-level` | `log_level` | `info` | `debug`, `info`, `warn` or `error` |
+| `-clipboard-backend` | `clipboard_backend` | `auto` | How clipboard changes are detected: `auto` uses X11 change events when available (no polling, and copying identical content again is noticed) and falls back to polling; `xclip` always polls every `-interval` |
 | `-config` | n/a | see below | Path to a YAML config file |
 | `-password-file` | **not allowed in YAML** | none | **A password source is required.** File holding the shared password (mode 0600, owned by you); `-` reads stdin |
 | `-password` | **not allowed in YAML** | none | **Deprecated and insecure** (visible in `ps` and shell history). Use `-password-file` |
@@ -310,6 +311,7 @@ bcast_listen: ":9999"
 poll_interval: 250ms
 max_payload_size: 1048576
 log_level: debug
+clipboard_backend: auto
 ```
 
 Rules worth knowing:

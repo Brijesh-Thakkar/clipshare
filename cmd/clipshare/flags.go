@@ -39,6 +39,7 @@ func parseOptions(args []string, usageOut io.Writer) (*options, error) {
 	interval := fs.Duration("interval", def.PollInterval, "local clipboard polling interval")
 	maxPayload := fs.Int64("max-payload-size", def.MaxPayloadSize, "largest clipboard item to send or accept, in bytes")
 	logLevel := fs.String("log-level", def.LogLevel, "log verbosity: debug, info, warn or error")
+	backend := fs.String("clipboard-backend", def.ClipboardBackend, "how clipboard changes are detected: auto (use change events, fall back to polling) or xclip (always poll)")
 	configPath := fs.String("config", "", "path to a YAML config file (default: $XDG_CONFIG_HOME/clipshare/config.yaml or ~/.config/clipshare/config.yaml)")
 	passwordFile := fs.String("password-file", "", "file containing the shared password (mode 0600, owned by you); \"-\" reads stdin")
 	password := fs.String("password", "", "DEPRECATED and insecure (visible in ps and shell history): use -password-file")
@@ -61,7 +62,9 @@ func parseOptions(args []string, usageOut io.Writer) (*options, error) {
 		MaxPayloadSize: maxPayload,
 		LogLevel:       logLevel,
 		ConfigPath:     configPath,
-		Provided:       provided,
+
+		ClipboardBackend: backend,
+		Provided:         provided,
 	})
 	if err != nil {
 		return nil, err

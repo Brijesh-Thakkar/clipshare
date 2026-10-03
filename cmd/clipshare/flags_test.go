@@ -74,6 +74,7 @@ func TestPrecedenceMatrix(t *testing.T) {
 		{"flag over yaml", y, []string{"-listen", ":7000", "-log-level", "error"}, ":7000", "error", 2 * time.Second, 2048},
 		{"flag equal to its default still beats yaml", y, []string{"-listen", ":9090", "-log-level", "info"}, ":9090", "info", 2 * time.Second, 2048},
 		{"unset flags do not clobber yaml", y, []string{"-interval", "3s"}, "127.0.0.1:8001", "warn", 3 * time.Second, 2048},
+		{"clipboard backend flag over yaml", "clipboard_backend: xclip\n", []string{"-clipboard-backend", "auto"}, ":9090", "info", 500 * time.Millisecond, config.MaxPayloadSize},
 		{"log level is case-normalised", "", []string{"-log-level", "DEBUG"}, ":9090", "debug", 500 * time.Millisecond, config.MaxPayloadSize},
 	}
 

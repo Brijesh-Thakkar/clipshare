@@ -43,7 +43,17 @@ type Config struct {
 	PollInterval   time.Duration `yaml:"poll_interval"`
 	MaxPayloadSize int64         `yaml:"max_payload_size"`
 	LogLevel       string        `yaml:"log_level"`
+
+	// ClipboardBackend selects how clipboard changes are detected: "auto" uses the windowing
+	// system's change events when available and falls back to polling; "xclip" always polls.
+	ClipboardBackend string `yaml:"clipboard_backend"`
 }
+
+// Clipboard backend choices.
+const (
+	BackendAuto  = "auto"
+	BackendXclip = "xclip"
+)
 
 // CLIFlags holds raw flag overrides passed at process launch.
 type CLIFlags struct {
@@ -54,6 +64,8 @@ type CLIFlags struct {
 	MaxPayloadSize *int64
 	LogLevel       *string
 	ConfigPath     *string
+
+	ClipboardBackend *string
 
 	// Provided records which CLI flags were explicitly supplied
 	// by the user.
@@ -76,6 +88,8 @@ func DefaultConfig() Config {
 		// dropping clipboard items that used to sync.
 		MaxPayloadSize: MaxPayloadSize,
 		LogLevel:       "info",
+
+		ClipboardBackend: BackendAuto,
 	}
 }
 
@@ -118,6 +132,7 @@ func Load(flags CLIFlags) (*Config, error) {
 
 	// Normalize user-facing string values before validation.
 	cfg.LogLevel = strings.ToLower(strings.TrimSpace(cfg.LogLevel))
+	cfg.ClipboardBackend = strings.ToLower(strings.TrimSpace(cfg.ClipboardBackend))
 
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf(
@@ -177,6 +192,15 @@ func (c *Config) Validate() error {
 		return fmt.Errorf(
 			"max_payload_size must not exceed %d bytes (the wire protocol's 10 MiB frame limit less headroom)",
 			MaxPayloadSize,
+		)
+	}
+
+	switch c.ClipboardBackend {
+	case BackendAuto, BackendXclip:
+	default:
+		return fmt.Errorf(
+			"invalid clipboard_backend %q: must be %q (use change events, fall back to polling) or %q (always poll)",
+			c.ClipboardBackend, BackendAuto, BackendXclip,
 		)
 	}
 
@@ -240,6 +264,10 @@ func applyCLIOverrides(cfg *Config, flags CLIFlags) {
 
 	if isProvided(flags, "log-level") {
 		cfg.LogLevel = *flags.LogLevel
+	}
+
+	if isProvided(flags, "clipboard-backend") {
+		cfg.ClipboardBackend = *flags.ClipboardBackend
 	}
 }
 

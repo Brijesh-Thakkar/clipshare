@@ -164,6 +164,8 @@ func (e *Engine) StartWatcher(
 		if err != nil {
 			slog.Warn("clipboard change events unavailable; polling instead", "err", err)
 		} else {
+			slog.Info("watching the clipboard for changes", "mode", "events")
+
 			if done := e.watchEvents(ctx, changes, onLocalChange); done {
 				return nil
 			}
@@ -171,6 +173,8 @@ func (e *Engine) StartWatcher(
 			slog.Warn("clipboard change events ended; polling instead")
 		}
 	}
+
+	slog.Info("watching the clipboard for changes", "mode", "polling", "interval", e.interval.String())
 
 	return e.poll(ctx, onLocalChange)
 }

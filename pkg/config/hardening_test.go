@@ -244,3 +244,37 @@ func TestMaxPayloadFitsInsideWireCeiling(t *testing.T) {
 		t.Fatal("default should preserve the effective limit of earlier versions")
 	}
 }
+
+func TestClipboardBackendSetting(t *testing.T) {
+	if DefaultConfig().ClipboardBackend != BackendAuto {
+		t.Fatalf("default = %q, want auto", DefaultConfig().ClipboardBackend)
+	}
+
+	for _, ok := range []string{"auto", "xclip", "AUTO", "  Xclip "} {
+		cfg, err := loadFile(t, "clipboard_backend: \""+ok+"\"\n")
+		if err != nil {
+			t.Fatalf("%q rejected: %v", ok, err)
+		}
+		if cfg.ClipboardBackend != strings.ToLower(strings.TrimSpace(ok)) {
+			t.Fatalf("%q normalised to %q", ok, cfg.ClipboardBackend)
+		}
+	}
+
+	for _, bad := range []string{"wayland", "events", "", "x11", "auto,xclip"} {
+		if _, err := loadFile(t, "clipboard_backend: \""+bad+"\"\n"); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+
+	// A flag overrides the file; an unset flag does not.
+	p := writeCfg(t, "clipboard_backend: xclip\n", 0o600)
+	auto := "auto"
+	cfg, err := Load(CLIFlags{ConfigPath: &p, ClipboardBackend: &auto, Provided: map[string]bool{"clipboard-backend": true}})
+	if err != nil || cfg.ClipboardBackend != "auto" {
+		t.Fatalf("flag did not override the file: %+v %v", cfg, err)
+	}
+	cfg, err = Load(CLIFlags{ConfigPath: &p, ClipboardBackend: &auto, Provided: map[string]bool{}})
+	if err != nil || cfg.ClipboardBackend != "xclip" {
+		t.Fatalf("an unset flag clobbered the file: %+v %v", cfg, err)
+	}
+}

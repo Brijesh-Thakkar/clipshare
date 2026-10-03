@@ -1225,6 +1225,28 @@ interfaces in its own package and inherits nothing from X11.
 
 ---
 
+## 2026-10-03 — M3 step 9: simultaneous copies resolve deterministically (newest copy wins)
+
+**Problem.** Two machines copying at about the same time each applied the other's item and swapped clipboards,
+never agreeing.
+
+**Rule.** Every local copy gets a stamp (copy time in ms, node label, per-node counter), carried inside the sealed
+body. A remote item is applied only if its stamp is later than the newest known (local or applied). Later time
+wins; ties break by node label bytes, then counter. All nodes apply the same total order, so they converge
+whatever the arrival order, and a late item (e.g. a held one flushed after discovery) cannot overwrite a newer copy.
+Held items keep their original copy time. The loser is logged at INFO (metadata only).
+
+**Honest limits.** Wall clocks: resolution is only as good as clock agreement (already required within 60 s by replay
+protection; copy times more than 60 s in the future are refused). A node with a fast clock wins more often.
+
+**Tests.** Unit + 500-case convergence property; a deterministic two-daemon crossing test that fails against
+no-resolution, older-wins, and send-time-stamping mutants. The random two-daemon test is only a smoke test: it
+cannot discriminate because independent polling phases rarely cross.
+
+**History note (relaxed rule).** Commit "perf(clipboard/x11): read text with one xclip process, not two" (was
+5309102) was amended before M3 was reviewed, to replace a test that could not fail. It was unpushed, untagged and
+unreviewed; this is the disclosure the rule requires.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

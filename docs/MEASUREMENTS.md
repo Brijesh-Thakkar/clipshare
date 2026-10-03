@@ -15,7 +15,7 @@ target), hash it. Three runs agreed within about 5%; the median is shown.
 
 | clipboard content | formats query only | full tick (query + read + hash) |
 |---|---|---|
-| text, 11 bytes | 1.87 ms | 5.6 ms |
+| text, 11 bytes | 1.87 ms | 5.6 ms (3.6 ms after reading UTF8_STRING directly) |
 | PNG, 1 MiB (incompressible) | 1.89 ms | 7.5 ms |
 | PNG, 7.5 MiB (incompressible) | 1.86 ms | 24.1 ms |
 | SHA-256 alone, 1 MiB / 8 MiB | 0.48 ms / 3.8 ms (about 2.2 GB/s) | |

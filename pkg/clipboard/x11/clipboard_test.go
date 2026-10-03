@@ -365,3 +365,37 @@ func TestMissingDisplayIsReportedAsUnavailable(t *testing.T) {
 		t.Fatalf("a missing X server must not look like an empty clipboard: %v", err)
 	}
 }
+
+// Owners that do not offer UTF8_STRING (older toolkits offer only STRING or text/plain) must still be
+// readable. LIMITATION, stated honestly: an xclip-owned selection answers a request for ANY target with its
+// data, so with xclip as the test owner the direct UTF8_STRING read always succeeds and the fallback branch in
+// Read cannot be reached. What can be tested is the part that decides WHICH target to fall back to, given
+// what the owner really offers; the "fall back after a failed direct read" wiring is a two-line branch
+// covered only by review.
+func TestFallbackPicksTheBestTargetTheOwnerOffers(t *testing.T) {
+	display := privateDisplay(t)
+	c := &Clipboard{Display: display}
+	ctx := ctx5(t)
+
+	for _, target := range []string{"STRING", "text/plain", "TEXT"} {
+		setRaw(t, display, target, []byte("x"))
+
+		args := c.fallbackTextArgs(ctx)
+		if got := strings.Join(args, " "); !strings.Contains(got, "-t "+target) {
+			t.Errorf("owner offering %s: fallback args = %q", target, got)
+		}
+
+		formats, err := c.Formats(ctx)
+		if err != nil || len(formats) != 1 || formats[0] != clipboard.FormatText {
+			t.Errorf("%s: Formats = %v, %v", target, formats, err)
+		}
+	}
+}
+
+func TestFallbackWithNoUsableTargetLetsXclipChoose(t *testing.T) {
+	c := &Clipboard{Display: ":59999"} // no server: targets cannot be queried
+	args := c.fallbackTextArgs(ctx5(t))
+	if strings.Contains(strings.Join(args, " "), "-t") || args[len(args)-1] != "-o" {
+		t.Fatalf("args = %v", args)
+	}
+}

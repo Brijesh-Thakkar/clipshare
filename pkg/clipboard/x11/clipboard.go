@@ -226,30 +226,30 @@ func (x *Clipboard) Read(ctx context.Context, format clipboard.Format) (clipboar
 		args = []string{"-selection", "clipboard", "-t", pngTarget, "-o"}
 
 	case clipboard.FormatText:
-		target := ""
+		// Almost every owner offers UTF8_STRING, so ask for it directly: one xclip process instead of
+		// two (no TARGETS round trip). Only if that target is not available do we look at what is
+		// offered and pick the best text target.
+		args = []string{"-selection", "clipboard", "-t", textTargets[0], "-o"}
 
-		names, err := x.targets(ctx)
-		if err == nil {
-			for _, t := range textTargets {
-				for _, n := range names {
-					if n == t && target == "" {
-						target = t
-					}
-				}
-			}
+		data, err := x.output(ctx, x.maxBytes(), args...)
+		if errors.Is(err, clipboard.ErrEmpty) {
+			args = x.fallbackTextArgs(ctx)
+			data, err = x.output(ctx, x.maxBytes(), args...)
 		}
 
-		args = []string{"-selection", "clipboard"}
-		if target != "" {
-			args = append(args, "-t", target)
-		}
-		args = append(args, "-o")
+		return x.finish(data, err, clipboard.FormatText)
 
 	default:
 		return clipboard.Item{}, clipboard.ErrUnsupported
 	}
 
 	data, err := x.output(ctx, x.maxBytes(), args...)
+
+	return x.finish(data, err, format)
+}
+
+// finish turns the bytes xclip produced into a validated item.
+func (x *Clipboard) finish(data []byte, err error, format clipboard.Format) (clipboard.Item, error) {
 	if err != nil {
 		return clipboard.Item{}, err
 	}
@@ -265,6 +265,23 @@ func (x *Clipboard) Read(ctx context.Context, format clipboard.Format) (clipboar
 	}
 
 	return item, nil
+}
+
+// fallbackTextArgs picks the best text target the owner actually offers, or lets xclip choose.
+func (x *Clipboard) fallbackTextArgs(ctx context.Context) []string {
+	args := []string{"-selection", "clipboard"}
+
+	if names, err := x.targets(ctx); err == nil {
+		for _, t := range textTargets {
+			for _, n := range names {
+				if n == t {
+					return append(args, "-t", t, "-o")
+				}
+			}
+		}
+	}
+
+	return append(args, "-o")
 }
 
 // Write places item on the clipboard. The item is validated first: an application the user pastes

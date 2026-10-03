@@ -1,6 +1,6 @@
 # ClipShare — Status and Handoff
 
-Written at the end of milestone M2.5 (2026-10-01) so a fresh session can start cold.
+Written at the end of milestone M2.5 (2026-10-01), updated after M2.6 (2026-10-03) so a fresh session can start cold.
 **Source of truth order when documents disagree: the code, then this file, then `docs/DECISIONS.md`
 (the append-only engineering log with the reasoning), then the README.** The README was wrong twice
 in this project's history; a test (`cmd/clipshare/readme_test.go`) now checks its flag/key/default
@@ -18,7 +18,7 @@ per-device identity.
 one, so the newest branch contains everything:
 
 `main` ← `baseline/m0-verify` ← `hardening/m1-security` ← `feat/m1.5-config` ← `chore/pre-m2-cleanups`
-← `feat/m2-systemd` ← **`feat/m2.5-sync-cleanup`** (current; ~50 commits ahead of `main`).
+← `feat/m2-systemd` ← `feat/m2.5-sync-cleanup` (~50 commits ahead of `main`) ← **`feat/m2.6-weak-tests`** (current).
 
 The owner reviews, merges and pushes. `pkg/ipc/` and `pkg/storage/` exist as **empty, untracked
 directories** (placeholders; `ipc` is the unbuilt M6 prerequisite).
@@ -44,7 +44,7 @@ Data path: `xclip` poll → `sync.Engine` (hash/dedupe) → `sync.Dispatcher` (s
 | `pkg/crypto` | `Cipher`: password → **Argon2id** (64 MiB, t=3, p=4, RFC 9106 second option, ~43 ms measured) with a **fixed application salt** → master key → **HKDF-SHA256** sub-keys (message key; beacon-auth key). **Envelope v2:** `[0x02][sender 8][unix-ms timestamp 8][nonce 12 random][ciphertext][GCM tag 16]`; AAD = version‖sender‖timestamp‖len(format)‖format. **Replay protection after authentication:** timestamp within ±60 s and a bounded (4096) seen-(nonce,sender) cache that **fails closed** when full. `BeaconAuth`: HMAC-SHA256 sign/verify. The receive side is stateful (replay cache): one `Cipher` per process. v1 (SHA-256 key, no version byte) is intentionally unsupported. |
 | `pkg/discovery` | UDP broadcast beacons `{id, addr, ts, mac}` every 3 s; peers expire after 10 s. Beacons are HMAC-signed with a ±60 s freshness window; parser caps (1 KiB datagram, 128-byte fields, no control chars); table cap 64. A peer's address host is taken from the packet **source IP** (only the port comes from the beacon). **Peers are keyed by address**: a restarted peer (new random id, same address) replaces its stale entry. `SetOnNewPeer` fires, outside the registry lock, for a new/returning/restarted address. |
 | `pkg/protocol` | Frame `[u32 length][u8 format][data]`; **only format 0x01 (text)**; hard 10 MiB ceiling; `ReadFrameLimit` takes a stricter limit; the buffer grows as bytes arrive (never allocated from the declared length). **No version field, no magic, no flags** (M3 changes this). |
-| `pkg/transport` | `Server`: one frame per connection; `Limits` enforced before any crypto — 32 concurrent connections, 4 per source IP, token bucket 5/s (burst 20) per IP, absolute 5 s frame read deadline, configurable max payload, bounded source table (4096). Tracks connections and waits for handlers on shutdown. `Send`: 5 s dial/write timeouts. The handler does **not** receive the peer's address. |
+| `pkg/transport` | `Server`: one frame per connection (`Limits.OnFrameError` reports every admitted connection that yields no valid frame); `Limits` enforced before any crypto — 32 concurrent connections, 4 per source IP, token bucket 5/s (burst 20) per IP, absolute 5 s frame read deadline, configurable max payload, bounded source table (4096). Tracks connections and waits for handlers on shutdown. `Send`: 5 s dial/write timeouts. The handler does **not** receive the peer's address. |
 | `pkg/sync` | `Engine`: polls (injectable ticker for tests), SHA-256 dedupe, echo suppression for remote writes (`OnRemoteItem`). **`Dispatcher`**: sends a local copy now if any peer is reachable, otherwise **holds one item (latest wins) for 30 s** and sends it when the registry reports a new peer; "delivered" means reached ≥1 peer; sends and holds share one lock so an older item can never land after a newer one. |
 | `pkg/secret` | Loads the password from a file (must be a regular file, owned by the current user, no group/other bits, ≤4 KiB, checked on the opened descriptor) or stdin (`-`). Injectable uid/stdin. |
 | `pkg/sdnotify` | stdlib-only `sd_notify`: `Ready`/`Stopping`/`Status`; no-op outside systemd; reads then unsets `NOTIFY_SOCKET`; accepts absolute-path and `@abstract` sockets only; strips newlines from status text. |
@@ -54,9 +54,9 @@ Data path: `xclip` poll → `sync.Engine` (hash/dedupe) → `sync.Dispatcher` (s
 | CI (`.github/workflows/go.yml`) | gofmt check, vet, build, `-race` tests under `xvfb-run`, linux/amd64 + darwin/arm64 build check (darwin builds but cannot work: X11-only), and a **non-blocking** netns job (unverified on GitHub runners; remove `continue-on-error` after one green run). |
 
 **Wire summary today:** `[u32 len][u8 format=1][ envelope v2 ]` over one TCP connection per item;
-beacons are JSON over UDP broadcast. Coverage snapshot (not a target): cmd 46.4%, clipboard 47.5%,
+beacons are JSON over UDP broadcast. Coverage snapshot (not a target): cmd 46.0%, clipboard 47.5%,
 config 96.0%, crypto 87.2%, discovery 90.0%, protocol 84.4%, sdnotify 91.7%, secret 84.8%, sync 93.7%,
-transport 85.2%.
+transport 86.2%.
 
 ## 2. Milestones completed (with tags)
 
@@ -70,6 +70,8 @@ transport 85.2%.
 | M2 systemd | `m2-systemd` (`feat/m2-systemd`) | User unit, installer, real-systemd test; exit-status design (78/1); journald priorities; startup prerequisite checks. |
 | M2.5 sync cleanup | `m2.5-sync-cleanup`, **`m2.5-complete`** (`feat/m2.5-sync-cleanup`) | Deterministic `pkg/sync` tests (injected ticker); early-copy hold/deliver (`Dispatcher`); one registry entry per address; sd_notify/`Type=notify`; structural clipboard guard in the systemd test. `m2.5-complete` is the final tag (includes this file). |
 
+| M2.6 weak tests | `m2.6-weak-tests` (`feat/m2.6-weak-tests`) | The six absence-after-sleep tests rewritten around observed events, each shown falsifiable; `transport.Limits.OnFrameError` added so rejected frames are observable; `go test -race -count=20 ./...` stable. |
+
 **Untouched:** M3 (wire format + images), M4 (compression — **GATE C**: show measurements first, owner
 decides), M5 (open-source hygiene: CONTRIBUTING, CODE_OF_CONDUCT, CI coverage/arm64, `docs/MEASUREMENTS.md`),
 M6 (tray app — **GATE D**: likely defer; needs an IPC channel first).
@@ -79,9 +81,9 @@ M6 (tray app — **GATE D**: likely defer; needs an IPC channel first).
 Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 
 **Tests**
-1. Six tests with the "sleep, then assert nothing happened" shape (can pass without exercising the code):
-   the e2e **replay** check (highest priority), the e2e hostile-input check, discovery hostile-beacon
-   "0 peers", transport idle-flood starvation, transport garbage-input, and the never-sends-READY check.
+1. ~~Six sleep-then-assert-absence tests~~ — **closed in M2.6** (commits `f7aed8b`..`5f5e0da`): each now waits for an
+   observed rejection event and was shown to fail when its protection is broken; the old replay test was demonstrated to
+   pass falsely against a slow daemon with broken replay protection. Rule to keep: never assert absence after a wait.
 2. `test/e2e` uses real tickers/sockets and polling; fine so far, the first place to look if CI flakes.
 3. Fuzzing was 2 minutes per target; run hours before a release.
 
@@ -164,7 +166,8 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 - A test that launches the real program must pin **every** environment variable that selects a real resource. No test may
   touch the owner's real clipboard (the systemd test now enforces this structurally with a guard shim).
 - Report what was *accepted* separately from what was *enforced*/*verified*; say "unverified" instead of ticking green.
-- Be wary of absence-assertions reached by waiting (see deferred finding 1).
+- **Never assert an absence after a wait.** Wait for an observed event proving the input was processed and rejected; if the
+  code emits no such event, add one. Prove every protection test falsifiable by breaking the protection and watching it fail.
 - Human gates: **GATE A** deferred; **GATE B** decided (secret file); **GATE C** compression (measure first, owner decides);
   **GATE D** tray app (cost/benefit first, owner decides).
 
@@ -202,7 +205,7 @@ allocating; fuzz every new parser; never log content (image bytes included); kee
 ## 7. Cold-start checklist for the next session
 
 ```bash
-git log --oneline -5 && git tag -l && git status --short        # expect clean, branch feat/m2.5-sync-cleanup
+git log --oneline -5 && git tag -l && git status --short        # expect clean, branch feat/m2.6-weak-tests
 go build ./... && go vet ./... && gofmt -l . && go test -count=1 -race ./...
 go test -race -count=20 ./pkg/sync/...                          # must be stable
 ./deployments/systemd/systemd-test.sh                           # real systemd + Xvfb (needs a built bin/clipshare)

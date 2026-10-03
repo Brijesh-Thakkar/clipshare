@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -105,6 +106,12 @@ func main() {
 
 	limits := transport.DefaultLimits()
 	limits.OnReject = newRejectLogger(5 * time.Second)
+	// Debug only: lets an operator (and the process tests) see that a malformed
+	// frame was received and dropped. The error describes the framing problem,
+	// never the content.
+	limits.OnFrameError = func(remote net.Addr, err error) {
+		slog.Debug("dropped invalid frame", "remote", remote.String(), "reason", err)
+	}
 	// The receiver accepts frames up to the configured content size plus
 	// room for the frame header and encryption envelope.
 	limits.MaxPayload = uint32(cfg.MaxPayloadSize + config.WireHeadroom)

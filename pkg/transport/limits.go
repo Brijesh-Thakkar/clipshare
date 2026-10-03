@@ -29,6 +29,13 @@ type Limits struct {
 	// OnReject, if set, is called (from the accept loop) for every refused
 	// connection. It must be fast and must not log unboundedly.
 	OnReject func(remote net.Addr, reason string)
+	// OnFrameError, if set, is called from the connection's goroutine whenever a
+	// connection that WAS admitted fails to deliver a valid frame (truncated,
+	// malformed, oversized, wrong protocol, disconnected early). It is how callers
+	// and tests observe that hostile input was processed and rejected, rather than
+	// inferring it from the absence of an effect. It must be fast; err never
+	// contains frame content.
+	OnFrameError func(remote net.Addr, err error)
 }
 
 // DefaultLimits are sized for a human copying at human speed: a legitimate

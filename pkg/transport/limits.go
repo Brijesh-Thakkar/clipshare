@@ -24,7 +24,7 @@ type Limits struct {
 	// ReadTimeout is an absolute deadline for receiving one whole frame
 	// (defeats slow-drip "slowloris" senders).
 	ReadTimeout time.Duration
-	// MaxPayload is the largest accepted frame payload in bytes.
+	// MaxPayload is the largest accepted message body in bytes (the 16-byte header is not counted).
 	MaxPayload uint32
 	// OnReject, if set, is called (from the accept loop) for every refused
 	// connection. It must be fast and must not log unboundedly.

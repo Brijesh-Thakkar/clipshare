@@ -32,8 +32,8 @@ func FuzzDecrypt(f *testing.F) {
 		f.Add(m, "text/plain;charset=utf-8")
 	}
 	f.Add([]byte{}, "")
-	f.Add([]byte{Version}, "x")
-	f.Add(bytes.Repeat([]byte{Version}, 64), "image/png")
+	f.Add([]byte{3}, "x")
+	f.Add(bytes.Repeat([]byte{3}, 64), "image/png")
 
 	f.Fuzz(func(t *testing.T, msg []byte, format string) {
 		// A fresh receiver each time so replay state cannot mask parsing.

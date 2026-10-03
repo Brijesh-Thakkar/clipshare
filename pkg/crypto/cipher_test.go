@@ -182,15 +182,6 @@ func TestSamePasswordSameKeyAcrossInstances(t *testing.T) {
 	}
 }
 
-func TestDecryptRejectsUnknownVersion(t *testing.T) {
-	c := newTestCipher(t, "pw")
-	msg, _ := c.Encrypt([]byte("hello"), testSender, testFormat)
-	msg[0] = 0x01
-	if _, _, err := c.Decrypt(msg, testFormat); !errors.Is(err, ErrUnsupportedVersion) {
-		t.Fatalf("got %v, want ErrUnsupportedVersion", err)
-	}
-}
-
 func TestEmptyPasswordRejected(t *testing.T) {
 	if _, err := NewCipherWithParams("", testParams); err == nil {
 		t.Fatal("empty password must be rejected")
@@ -245,20 +236,6 @@ func TestDecryptReturnsAuthenticatedSender(t *testing.T) {
 	}
 }
 
-func TestAADDistinguishesFieldBoundaries(t *testing.T) {
-	// Length-prefixing the format prevents ambiguity between fields.
-	a := aad(Version, SenderID{1}, 0, "ab")
-	b := aad(Version, SenderID{1}, 0, "a")
-	if string(a) == string(b) {
-		t.Fatal("distinct headers produced identical AAD")
-	}
-}
-
-// TestNoncesAreUniqueAcrossConcurrentSenders exercises the property the
-// design relies on: many independent senders sharing one key must never
-// reuse a (key, nonce) pair. Random 96-bit nonces make a collision
-// astronomically unlikely (see docs/DECISIONS.md, M1.4); this test would
-// catch a regression to a low-entropy or counter-from-zero nonce scheme.
 func TestNoncesAreUniqueAcrossConcurrentSenders(t *testing.T) {
 	const senders, perSender = 8, 5000
 
@@ -284,7 +261,7 @@ func TestNoncesAreUniqueAcrossConcurrentSenders(t *testing.T) {
 					return
 				}
 				var k key
-				copy(k[:], msg[headerLen:headerLen+nonceLen])
+				copy(k[:], msg[offNonce:offNonce+nonceLen])
 				local = append(local, k)
 			}
 			mu.Lock()
@@ -303,7 +280,7 @@ func TestNoncesAreUniqueAcrossConcurrentSenders(t *testing.T) {
 func TestNonceIsNotAllZero(t *testing.T) {
 	c := newTestCipher(t, "pw")
 	msg, _ := c.Encrypt([]byte("x"), testSender, testFormat)
-	if bytes.Equal(msg[headerLen:headerLen+nonceLen], make([]byte, nonceLen)) {
+	if bytes.Equal(msg[offNonce:offNonce+nonceLen], make([]byte, nonceLen)) {
 		t.Fatal("nonce is all zero")
 	}
 }

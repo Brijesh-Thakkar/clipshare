@@ -8,39 +8,36 @@ import (
 	"time"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
-	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 )
 
-// encryptor is the part of *crypto.Cipher the sender needs.
-type encryptor interface {
-	Encrypt(plaintext []byte, sender clipcrypto.SenderID, format string) ([]byte, error)
-}
+// sealFunc turns a clipboard item into a protocol message whose header is bound into
+// the sealed body (wire.SealItem in production).
+type sealFunc func(item clipboard.Item) (protocol.Message, error)
 
-// frameSender delivers one already-encrypted item to one peer address
+// messageSender delivers one already-sealed message to one peer address
 // (transport.Send in production).
-type frameSender func(ctx context.Context, addr string, item clipboard.Item) error
+type messageSender func(ctx context.Context, addr string, msg protocol.Message) error
 
-// newSender returns the SendFunc used by the dispatcher: it encrypts the item
-// ONCE per call (fresh timestamp and nonce at send time, which matters for held
-// items) and delivers the same authenticated ciphertext to every peer
-// concurrently. It returns how many peers accepted it. Logs carry sizes and
-// addresses only, never clipboard content.
-func newSender(enc encryptor, id clipcrypto.SenderID, deliver frameSender) syncengine.SendFunc {
+// newSender returns the SendFunc used by the dispatcher: it seals the item ONCE per
+// call (fresh timestamp and nonce at send time, which matters for held items) and
+// delivers the same authenticated message to every peer concurrently. It returns
+// how many peers accepted it. Logs carry sizes and addresses only, never clipboard
+// content.
+func newSender(seal sealFunc, deliver messageSender) syncengine.SendFunc {
 	return func(ctx context.Context, peers []string, item clipboard.Item) int {
 		if len(peers) == 0 {
 			return 0
 		}
 
-		ciphertext, err := enc.Encrypt(item.Data, id, string(item.Format))
+		msg, err := seal(item)
 		if err != nil {
-			slog.Error("failed to encrypt clipboard item", "err", err)
+			slog.Error("failed to seal clipboard item", "err", err)
 			return 0
 		}
 
-		item.Data = ciphertext
-
-		slog.Debug("sending encrypted clipboard item", "bytes", len(item.Data), "peers", len(peers))
+		slog.Debug("sending encrypted clipboard item", "bytes", len(msg.Body), "peers", len(peers))
 
 		var (
 			wg        sync.WaitGroup
@@ -57,7 +54,7 @@ func newSender(enc encryptor, id clipcrypto.SenderID, deliver frameSender) synce
 
 				start := time.Now()
 
-				if err := deliver(ctx, addr, item); err != nil {
+				if err := deliver(ctx, addr, msg); err != nil {
 					// A peer may be temporarily unavailable; keep going.
 					if ctx.Err() == nil {
 						slog.Warn("failed to send clipboard", "peer", addr, "err", err)
@@ -66,7 +63,7 @@ func newSender(enc encryptor, id clipcrypto.SenderID, deliver frameSender) synce
 				}
 
 				delivered.Add(1)
-				slog.Debug("sent encrypted clipboard item", "bytes", len(item.Data), "peer", addr, "took", time.Since(start))
+				slog.Debug("sent encrypted clipboard item", "bytes", len(msg.Body), "peer", addr, "took", time.Since(start))
 			}()
 		}
 

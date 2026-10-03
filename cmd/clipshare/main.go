@@ -18,10 +18,12 @@ import (
 	"github.com/Brijesh-Thakkar/clipshare/pkg/config"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/sdnotify"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/secret"
 	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/transport"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/wire"
 )
 
 func main() {
@@ -106,14 +108,13 @@ func main() {
 
 	limits := transport.DefaultLimits()
 	limits.OnReject = newRejectLogger(5 * time.Second)
-	// Debug only: lets an operator (and the process tests) see that a malformed
-	// frame was received and dropped. The error describes the framing problem,
+	// Every invalid frame is reported (debug), and an incompatible-version peer is
+	// reported at WARN with what to do. The error describes the framing problem,
 	// never the content.
-	limits.OnFrameError = func(remote net.Addr, err error) {
-		slog.Debug("dropped invalid frame", "remote", remote.String(), "reason", err)
-	}
-	// The receiver accepts frames up to the configured content size plus
-	// room for the frame header and encryption envelope.
+	limits.OnFrameError = newFrameErrorLogger(30 * time.Second)
+
+	// The receiver accepts message bodies up to the configured content size plus room
+	// for the sealed-body overhead (sender, timestamp, nonce, tag).
 	limits.MaxPayload = uint32(cfg.MaxPayloadSize + config.WireHeadroom)
 	server.SetLimits(limits)
 
@@ -148,7 +149,10 @@ func main() {
 			}
 			return addrs
 		},
-		newSender(cph, senderID, transport.Send),
+		newSender(
+			func(item clipboard.Item) (protocol.Message, error) { return wire.SealItem(cph, senderID, item) },
+			transport.Send,
+		),
 		syncengine.DefaultHoldTTL,
 	)
 	registry.SetOnNewPeer(func(discovery.Peer) { dispatcher.PeerAppeared() })
@@ -173,21 +177,29 @@ func main() {
 
 	// Start the TCP server.
 	go func() {
-		err := server.Serve(ctx, func(item clipboard.Item) {
-			slog.Debug("received encrypted clipboard item", "bytes", len(item.Data))
+		err := server.Serve(ctx, func(remote net.Addr, msg protocol.Message) {
+			slog.Debug("received message",
+				"remote", remote.String(), "type", msg.Header.Type.String(),
+				"format", uint16(msg.Header.Format), "bytes", len(msg.Body))
 
-			// Decrypt and authenticate the received payload before
-			// passing it to the clipboard synchronization engine.
-			decryptedData, _, err := cph.Decrypt(item.Data, string(item.Format))
-			if err != nil {
-				// The error is one of the crypto package's sentinel
-				// errors (bad password/corrupt, unsupported version,
-				// replay, stale timestamp); none contains payload bytes.
-				slog.Warn("rejected incoming clipboard message", "reason", err)
+			// Only clip messages exist so far; the other defined types belong to lazy
+			// transfer, which this build does not implement. Say so instead of silently
+			// ignoring them.
+			if msg.Header.Type != protocol.TypeClip {
+				slog.Warn("rejected incoming clipboard message",
+					"remote", remote.String(), "reason", "message type not supported by this build: "+msg.Header.Type.String())
 				return
 			}
 
-			item.Data = decryptedData
+			// Authenticate header and body together before anything is applied.
+			item, _, err := wire.OpenItem(cph, msg)
+			if err != nil {
+				// The error is one of the crypto/wire sentinel errors (bad
+				// password/corrupt, replay, stale timestamp, unsupported format);
+				// none contains payload bytes.
+				slog.Warn("rejected incoming clipboard message", "remote", remote.String(), "reason", err)
+				return
+			}
 
 			slog.Debug("decrypted clipboard item", "bytes", len(item.Data))
 

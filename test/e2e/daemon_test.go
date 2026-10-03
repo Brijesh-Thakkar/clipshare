@@ -3,7 +3,6 @@ package e2e
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +19,9 @@ import (
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/transport"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/wire"
 )
 
 const (
@@ -146,10 +147,10 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 		}
 	}
 
-	send := func(item clipboard.Item) error {
+	send := func(msg protocol.Message) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		return transport.Send(ctx, tcpAddr, item)
+		return transport.Send(ctx, tcpAddr, msg)
 	}
 
 	clip := func() string {
@@ -166,7 +167,6 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	format := string(clipboard.FormatText)
 	sender := clipcrypto.SenderID{9, 9, 9}
 
 	// Everything below waits for OBSERVED EVENTS in the daemon's log, never for a
@@ -176,13 +176,14 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	// been logged.
 	count := func(sub string) int { return strings.Count(logs.String(), sub) }
 	const (
-		logDropped = "dropped invalid frame"                 // transport: malformed/oversized/short frame
-		logRejects = "rejected incoming clipboard message"   // crypto: bad password/version/replay/stale
-		logApplyEr = "failed to apply remote clipboard item" // authentic, but the clipboard refused it
-		logReplay  = "replayed message rejected"             // crypto: ErrReplay
-		logSending = "sending encrypted clipboard item"      // dispatcher reached a peer
+		logDropped  = "dropped invalid frame"                       // transport: malformed/oversized/short frame
+		logIncompat = "dropped a message from an incompatible peer" // transport: pre-v3 / other-version peer (WARN)
+		logRejects  = "rejected incoming clipboard message"         // crypto: bad password/version/replay/stale
+		logApplyEr  = "failed to apply remote clipboard item"       // authentic, but the clipboard refused it
+		logReplay   = "replayed message rejected"                   // crypto: ErrReplay
+		logSending  = "sending encrypted clipboard item"            // dispatcher reached a peer
 	)
-	outcomes := func() int { return count(logDropped) + count(logRejects) + count(logApplyEr) }
+	outcomes := func() int { return count(logDropped) + count(logIncompat) + count(logRejects) + count(logApplyEr) }
 	processed := 0
 	barrier := func(what string) {
 		t.Helper()
@@ -193,17 +194,24 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	}
 
 	// --- hostile TCP input -------------------------------------------------
-	var huge [5]byte
-	binary.BigEndian.PutUint32(huge[:4], 0xFFFFFFFF)
-	huge[4] = 1
+	hdr := func(h protocol.Header) []byte {
+		h.Version = protocol.Version
+		return h.Bytes()
+	}
+	clipHdr := func(length uint32) protocol.Header {
+		return protocol.Header{Type: protocol.TypeClip, Format: protocol.FormatText, Length: length}
+	}
+	legacy := append([]byte{0, 0, 0, 40, 1}, bytes.Repeat([]byte{0x01}, 40)...) // an old (pre-v3) peer's frame
+
 	for i, b := range [][]byte{
-		{},                               // connect + disconnect            -> dropped frame
-		{0x00, 0x00},                     // truncated length                -> dropped frame
-		{0, 0, 0, 0},                     // zero length                     -> dropped frame
-		{0, 0, 0, 1, 1},                  // frame with no data              -> reaches crypto, rejected
-		{0, 0, 0, 9, 1, 'a', 'b'},        // disconnect mid-message          -> dropped frame
-		huge[:],                          // 4 GiB claim                     -> dropped frame
-		[]byte("GET / HTTP/1.1\r\n\r\n"), // wrong protocol                  -> dropped frame
+		{},                                // connect + disconnect            -> dropped frame
+		{0x00, 0x00},                      // truncated header                -> dropped frame
+		{0, 0, 0, 0},                      // truncated header                -> dropped frame
+		hdr(clipHdr(0)),                   // valid message, empty body       -> reaches crypto, rejected
+		append(hdr(clipHdr(9)), 'a', 'b'), // disconnect mid-message          -> dropped frame
+		hdr(clipHdr(0xFFFFFFFF)),          // 4 GiB claim                     -> dropped frame
+		[]byte("GET / HTTP/1.1\r\n\r\n"),  // wrong protocol                  -> dropped frame
+		legacy,                            // pre-v3 peer                     -> dropped frame (told to upgrade)
 	} {
 		c, err := net.Dial("tcp", tcpAddr)
 		if err != nil {
@@ -214,37 +222,57 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 		barrier(fmt.Sprintf("malformed TCP input #%d", i))
 	}
 
-	// Well-formed frames that must fail in the crypto layer.
-	wrong, _ := bad.Encrypt([]byte(secretPayload+"-wrong"), sender, format) // WRONG password
-	for name, data := range map[string][]byte{
+	// Well-formed messages that must fail in the crypto layer.
+	wrong, err := wire.SealItem(bad, sender, clipboard.Item{Data: []byte(secretPayload + "-wrong"), Format: clipboard.FormatText}) // WRONG password
+	if err != nil {
+		t.Fatal(err)
+	}
+	genuine, err := wire.SealItem(good, sender, clipboard.Item{Data: []byte(secretPayload + "-relabel"), Format: clipboard.FormatText})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relabelled := genuine
+	relabelled.Header.Format = protocol.FormatPNG // an attacker relabels a text clip as an image
+	for name, msg := range map[string]protocol.Message{
 		"wrong-password message": wrong,
-		"garbage ciphertext":     bytes.Repeat([]byte{0xAB}, 64),
-		"v1-style message":       bytes.Repeat([]byte{0x01}, 40),
+		"garbage ciphertext":     {Header: clipHdr(64), Body: bytes.Repeat([]byte{0xAB}, 64)},
+		"relabelled header":      relabelled,
 	} {
-		if err := send(clipboard.Item{Data: data, Format: clipboard.FormatText}); err != nil {
+		if err := send(msg); err != nil {
 			t.Fatalf("send %s: %v", name, err)
 		}
 		barrier(name)
 	}
 
 	// Authentic message with an empty plaintext: authenticates, then the clipboard refuses it.
-	empty, _ := good.Encrypt(nil, sender, format)
-	if err := send(clipboard.Item{Data: empty, Format: clipboard.FormatText}); err != nil {
+	empty, err := wire.SealItem(good, sender, clipboard.Item{Data: nil, Format: clipboard.FormatText})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := send(empty); err != nil {
 		t.Fatalf("send: %v", err)
 	}
 	barrier("authentic empty message")
 
-	// Every input was processed; now the absences mean something. Exactly 6 frames were
-	// malformed, 4 messages were rejected by crypto (the 1-byte frame + 3 bad ones), and
-	// the empty one failed to apply.
+	// Every input was processed; now the absences mean something. Exactly 7 inputs were
+	// malformed at the framing level, 4 messages were rejected by crypto (the empty-body
+	// one, the wrong password, the garbage and the relabelled header), and the empty
+	// authentic one failed to apply.
 	if got := count(logDropped); got != 6 {
 		t.Fatalf("dropped-frame events = %d, want 6", got)
+	}
+	if got := count(logIncompat); got != 1 {
+		t.Fatalf("incompatible-peer warnings = %d, want 1 (the pre-v3 frame)", got)
 	}
 	if got := count(logRejects); got != 4 {
 		t.Fatalf("crypto rejections = %d, want 4", got)
 	}
 	if got := count(logApplyEr); got != 1 {
 		t.Fatalf("apply failures = %d, want 1", got)
+	}
+	// The pre-v3 peer was told what to do about it, not just dropped.
+	if !strings.Contains(logs.String(), "upgrade") {
+		t.Fatalf("a pre-v3 peer's frame was dropped without telling the operator to upgrade:\n%s", logs.String())
 	}
 	if got := clip(); got != "" {
 		t.Fatalf("hostile input changed the clipboard: %q", got)
@@ -326,8 +354,11 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	assertAlive("hostile UDP input")
 
 	// --- the daemon still serves a legitimate peer ---------------------------
-	legit, _ := good.Encrypt([]byte(secretPayload), sender, format)
-	if err := send(clipboard.Item{Data: legit, Format: clipboard.FormatText}); err != nil {
+	legit, err := wire.SealItem(good, sender, clipboard.Item{Data: []byte(secretPayload), Format: clipboard.FormatText})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := send(legit); err != nil {
 		t.Fatalf("send legit: %v", err)
 	}
 	eventually(t, "legit message applied", 3*time.Second, func() bool { return clip() == secretPayload })
@@ -349,7 +380,7 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	//    a fixed sleep followed by "the clipboard is unchanged" would also pass if the
 	//    frame had not been looked at yet.
 	replaysBefore := count(logReplay)
-	if err := send(clipboard.Item{Data: legit, Format: clipboard.FormatText}); err != nil {
+	if err := send(legit); err != nil {
 		t.Fatalf("send replay: %v", err)
 	}
 	eventually(t, "the replayed frame to be rejected", 10*time.Second, func() bool {

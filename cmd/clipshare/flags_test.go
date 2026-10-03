@@ -12,6 +12,7 @@ import (
 	"github.com/Brijesh-Thakkar/clipshare/pkg/config"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/wire"
 )
 
 // isolate points HOME and XDG_CONFIG_HOME at an empty temp dir so the
@@ -204,25 +205,25 @@ func TestHelpIsNotAnError(t *testing.T) {
 	}
 }
 
-// The maximum configurable item must still fit one frame after encryption,
-// and the receiver limit derived in main must admit it.
+// The maximum configurable item must still fit one message after sealing, and the
+// receiver limit derived in main must admit its body.
 func TestMaxConfiguredPayloadFitsTheWire(t *testing.T) {
 	c, err := clipcrypto.NewCipherWithParams("pw", clipcrypto.Params{Time: 1, MemoryKiB: 64, Threads: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	content := make([]byte, config.MaxPayloadSize)
-	enc, err := c.Encrypt(content, clipcrypto.SenderID{}, string(clipboard.FormatText))
+	msg, err := wire.SealItem(c, clipcrypto.SenderID{}, clipboard.Item{Data: content, Format: clipboard.FormatText})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("max-size item cannot be sealed: %v", err)
 	}
 
 	var buf bytes.Buffer
-	if err := protocol.WriteFrame(&buf, clipboard.Item{Data: enc, Format: clipboard.FormatText}); err != nil {
+	if err := protocol.WriteMessage(&buf, msg); err != nil {
 		t.Fatalf("max-size item does not fit the wire: %v", err)
 	}
 	limit := uint32(config.MaxPayloadSize + config.WireHeadroom)
-	if _, err := protocol.ReadFrameLimit(&buf, limit); err != nil {
+	if _, err := protocol.ReadMessage(&buf, limit); err != nil {
 		t.Fatalf("receiver limit %d rejects a max-size item: %v", limit, err)
 	}
 }

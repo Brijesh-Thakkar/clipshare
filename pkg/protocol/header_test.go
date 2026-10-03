@@ -238,3 +238,25 @@ func TestFormatRegistryIsStable(t *testing.T) {
 		t.Fatal("implemented set changed")
 	}
 }
+
+func TestEmptyBodyAndExactLimitBoundary(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteMessage(&buf, Message{Header: Header{Type: TypeClip, Format: FormatText}}); err != nil {
+		t.Fatalf("empty body: %v", err)
+	}
+	m, err := ReadMessage(&buf, 0)
+	if err != nil || len(m.Body) != 0 {
+		t.Fatalf("empty body read: %v %+v", err, m)
+	}
+
+	body := make([]byte, 1000)
+	buf.Reset()
+	_ = WriteMessage(&buf, Message{Header: Header{Type: TypeClip, Format: FormatText, Length: 1000}, Body: body})
+	raw := buf.Bytes()
+	if _, err := ReadMessage(bytes.NewReader(raw), 1000); err != nil {
+		t.Fatalf("a body exactly at the limit must be accepted: %v", err)
+	}
+	if _, err := ReadMessage(bytes.NewReader(raw), 999); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("one byte over the limit: got %v", err)
+	}
+}

@@ -3,17 +3,18 @@ package transport
 import (
 	"bytes"
 	"context"
+	"net"
 	"testing"
 	"time"
 
-	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 )
 
 func TestServerSendReceive(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	received := make(chan clipboard.Item, 1)
+	received := make(chan protocol.Message, 1)
 	serverErr := make(chan error, 1)
 
 	server := NewServer("127.0.0.1:0")
@@ -32,16 +33,20 @@ func TestServerSendReceive(t *testing.T) {
 	}
 
 	go func() {
-		err := server.Serve(ctx, func(item clipboard.Item) {
-			received <- item
+		err := server.Serve(ctx, func(remote net.Addr, m protocol.Message) {
+			if remote == nil {
+				t.Error("handler got no remote address")
+			}
+			received <- m
 		})
 
 		serverErr <- err
 	}()
 
-	expected := clipboard.Item{
-		Data:   []byte("clipshare-tcp-test"),
-		Format: clipboard.FormatText,
+	body := []byte("clipshare-tcp-test")
+	expected := protocol.Message{
+		Header: protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: protocol.FormatText, Length: uint32(len(body))},
+		Body:   body,
 	}
 
 	sendCtx, sendCancel := context.WithTimeout(
@@ -56,20 +61,12 @@ func TestServerSendReceive(t *testing.T) {
 
 	select {
 	case got := <-received:
-		if got.Format != expected.Format {
-			t.Fatalf(
-				"format mismatch: got %q, want %q",
-				got.Format,
-				expected.Format,
-			)
+		if got.Header != expected.Header {
+			t.Fatalf("header mismatch: got %+v, want %+v", got.Header, expected.Header)
 		}
 
-		if !bytes.Equal(got.Data, expected.Data) {
-			t.Fatalf(
-				"data mismatch: got %q, want %q",
-				got.Data,
-				expected.Data,
-			)
+		if !bytes.Equal(got.Body, expected.Body) {
+			t.Fatalf("body mismatch: got %q, want %q", got.Body, expected.Body)
 		}
 
 	case <-time.After(2 * time.Second):

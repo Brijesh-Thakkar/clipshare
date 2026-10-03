@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 )
 
@@ -60,13 +59,18 @@ func (s *Server) Listen() error {
 	return nil
 }
 
-// Serve accepts incoming TCP connections and processes clipboard frames
+// Handler receives each valid message together with the address it came from.
+// The message is NOT authenticated here: the transport only guarantees that the
+// header parsed and the body arrived complete and within limits.
+type Handler func(remote net.Addr, msg protocol.Message)
+
+// Serve accepts incoming TCP connections and processes protocol messages
 // until the context is cancelled or an unrecoverable listener error occurs.
 //
 // The listener must have been created by calling Listen first.
 func (s *Server) Serve(
 	ctx context.Context,
-	handler func(item clipboard.Item),
+	handler Handler,
 ) error {
 	if s.listener == nil {
 		return errors.New("server not listening")
@@ -141,7 +145,7 @@ func (s *Server) Serve(
 // The listener is created synchronously before the accept loop starts.
 func (s *Server) ListenAndServe(
 	ctx context.Context,
-	handler func(item clipboard.Item),
+	handler Handler,
 ) error {
 	if err := s.Listen(); err != nil {
 		return err
@@ -155,7 +159,7 @@ func (s *Server) ListenAndServe(
 func (s *Server) handleConnection(
 	ctx context.Context,
 	conn net.Conn,
-	handler func(item clipboard.Item),
+	handler Handler,
 ) {
 	defer conn.Close()
 
@@ -164,7 +168,7 @@ func (s *Server) handleConnection(
 		return
 	}
 
-	item, err := protocol.ReadFrameLimit(conn, s.limits.MaxPayload)
+	msg, err := protocol.ReadMessage(conn, s.limits.MaxPayload)
 	if err != nil {
 		if s.limits.OnFrameError != nil {
 			s.limits.OnFrameError(conn.RemoteAddr(), err)
@@ -177,7 +181,7 @@ func (s *Server) handleConnection(
 		return
 	}
 
-	handler(item)
+	handler(conn.RemoteAddr(), msg)
 }
 
 func (s *Server) track(c net.Conn) bool {
@@ -230,14 +234,14 @@ func (s *Server) Addr() net.Addr {
 	return s.listener.Addr()
 }
 
-// Send connects to targetAddr and transmits item over TCP.
+// Send connects to targetAddr and transmits msg over TCP.
 //
 // The connection is established using the supplied context and a
-// write deadline is applied before sending the protocol frame.
+// write deadline is applied before sending the message.
 func Send(
 	ctx context.Context,
 	targetAddr string,
-	item clipboard.Item,
+	msg protocol.Message,
 ) error {
 	dialCtx, cancel := context.WithTimeout(ctx, DefaultTimeout)
 	defer cancel()
@@ -258,8 +262,8 @@ func Send(
 		return fmt.Errorf("set write deadline: %w", err)
 	}
 
-	if err := protocol.WriteFrame(conn, item); err != nil {
-		return fmt.Errorf("send clipboard frame: %w", err)
+	if err := protocol.WriteMessage(conn, msg); err != nil {
+		return fmt.Errorf("send message: %w", err)
 	}
 
 	return nil

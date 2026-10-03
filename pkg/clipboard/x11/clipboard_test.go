@@ -1,4 +1,4 @@
-package clipboard
+package x11
 
 import (
 	"bytes"
@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"testing"
 	"time"
+
+	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 )
 
 // privateDisplay starts a throwaway Xvfb X server and returns its display name, or skips the
@@ -48,7 +50,7 @@ func privateDisplay(t *testing.T) string {
 	return ""
 }
 
-func TestX11ClipboardRoundTrip(t *testing.T) {
+func TestClipboardRoundTrip(t *testing.T) {
 	// An environment-dependent integration test: needs xclip and Xvfb. It runs against a
 	// PRIVATE X server, never the ambient $DISPLAY.
 	display := privateDisplay(t)
@@ -61,34 +63,34 @@ func TestX11ClipboardRoundTrip(t *testing.T) {
 	)
 	defer cancel()
 
-	clipboard := &X11Clipboard{Display: display}
+	board := &Clipboard{Display: display}
 
 	// Use deterministic test data instead of whatever happens
 	// to be in the user's clipboard.
 	expected := []byte("clipshare-test-123")
 
-	item := Item{
+	item := clipboard.Item{
 		Data:   expected,
-		Format: FormatText,
+		Format: clipboard.FormatText,
 	}
 
 	// Write our known test data to the clipboard.
-	if err := clipboard.Write(ctx, item); err != nil {
+	if err := board.Write(ctx, item); err != nil {
 		t.Fatalf("failed to write clipboard: %v", err)
 	}
 
 	// Read the clipboard back.
-	got, err := clipboard.Read(ctx, FormatText)
+	got, err := board.Read(ctx, clipboard.FormatText)
 	if err != nil {
 		t.Fatalf("failed to read clipboard: %v", err)
 	}
 
 	// Verify that the format was preserved.
-	if got.Format != FormatText {
+	if got.Format != clipboard.FormatText {
 		t.Fatalf(
 			"unexpected clipboard format: got %q, want %q",
 			got.Format,
-			FormatText,
+			clipboard.FormatText,
 		)
 	}
 

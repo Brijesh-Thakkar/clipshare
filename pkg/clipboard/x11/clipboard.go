@@ -1,4 +1,9 @@
-package clipboard
+// Package x11 is the xclip-based clipboard backend for X11 and XWayland.
+//
+// It lives in its own package so that the clipboard types (pkg/clipboard) stay free of any
+// backend: a future Wayland backend is a sibling package that implements the same interfaces
+// and inherits nothing from here.
+package x11
 
 import (
 	"context"
@@ -6,10 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 )
 
-// X11Clipboard implements the Clipboard interface using xclip.
-type X11Clipboard struct {
+// Clipboard implements clipboard.Clipboard using xclip.
+type Clipboard struct {
 	// Display, if set, is the X display xclip talks to (for example ":97"), overriding
 	// $DISPLAY and ignoring $XAUTHORITY. Empty means "use the process environment", which
 	// is what the daemon does. Tests set it to a private server so that they can never touch
@@ -18,7 +25,7 @@ type X11Clipboard struct {
 }
 
 // command builds an xclip invocation for this clipboard's display.
-func (x *X11Clipboard) command(ctx context.Context, args ...string) *exec.Cmd {
+func (x *Clipboard) command(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "xclip", args...)
 
 	if x.Display != "" {
@@ -35,18 +42,18 @@ func (x *X11Clipboard) command(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// Compile-time assertion to ensure X11Clipboard implements Clipboard.
-var _ Clipboard = (*X11Clipboard)(nil)
+// Compile-time assertion that Clipboard implements the backend interface.
+var _ clipboard.Clipboard = (*Clipboard)(nil)
 
 // Read retrieves the current clipboard contents from the X11 clipboard.
-func (x *X11Clipboard) Read(
+func (x *Clipboard) Read(
 	ctx context.Context,
-	format Format,
-) (Item, error) {
+	format clipboard.Format,
+) (clipboard.Item, error) {
 
 	// Phase 1 supports text clipboard contents only.
-	if format != FormatText {
-		return Item{}, ErrUnsupported
+	if format != clipboard.FormatText {
+		return clipboard.Item{}, clipboard.ErrUnsupported
 	}
 
 	// Run xclip:
@@ -63,7 +70,7 @@ func (x *X11Clipboard) Read(
 		// If the context expired or was cancelled,
 		// return the context error directly.
 		if ctx.Err() != nil {
-			return Item{}, ctx.Err()
+			return clipboard.Item{}, ctx.Err()
 		}
 
 		// xclip exits with status 1 when there is no
@@ -73,40 +80,40 @@ func (x *X11Clipboard) Read(
 		// treating it as a system/backend failure.
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			return Item{}, ErrEmpty
+			return clipboard.Item{}, clipboard.ErrEmpty
 		}
 
 		// Any other xclip failure means the clipboard
 		// backend is unavailable.
-		return Item{}, errors.Join(ErrUnavailable, err)
+		return clipboard.Item{}, errors.Join(clipboard.ErrUnavailable, err)
 	}
 
 	// xclip succeeded but returned no data.
 	if len(data) == 0 {
-		return Item{}, ErrEmpty
+		return clipboard.Item{}, clipboard.ErrEmpty
 	}
 
-	return Item{
+	return clipboard.Item{
 		Data:   data,
 		Format: format,
 	}, nil
 }
 
 // Write writes the provided clipboard item to the X11 clipboard.
-func (x *X11Clipboard) Write(
+func (x *Clipboard) Write(
 	ctx context.Context,
-	item Item,
+	item clipboard.Item,
 ) error {
 
 	// Phase 1 supports text clipboard contents only.
-	if item.Format != FormatText {
-		return ErrUnsupported
+	if item.Format != clipboard.FormatText {
+		return clipboard.ErrUnsupported
 	}
 
 	// An empty payload is not a valid clipboard item
 	// for the current Phase 1 API.
 	if len(item.Data) == 0 {
-		return ErrEmpty
+		return clipboard.ErrEmpty
 	}
 
 	// Run xclip:
@@ -120,12 +127,12 @@ func (x *X11Clipboard) Write(
 	// Create a pipe connected to xclip's stdin.
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return errors.Join(ErrUnavailable, err)
+		return errors.Join(clipboard.ErrUnavailable, err)
 	}
 
 	// Start xclip before writing to its stdin.
 	if err := cmd.Start(); err != nil {
-		return errors.Join(ErrUnavailable, err)
+		return errors.Join(clipboard.ErrUnavailable, err)
 	}
 
 	// Write the clipboard payload to xclip.
@@ -144,7 +151,7 @@ func (x *X11Clipboard) Write(
 			return ctx.Err()
 		}
 
-		return errors.Join(ErrUnavailable, writeErr)
+		return errors.Join(clipboard.ErrUnavailable, writeErr)
 	}
 
 	// Handle errors while closing stdin.
@@ -153,7 +160,7 @@ func (x *X11Clipboard) Write(
 			return ctx.Err()
 		}
 
-		return errors.Join(ErrUnavailable, closeErr)
+		return errors.Join(clipboard.ErrUnavailable, closeErr)
 	}
 
 	// Handle errors reported by xclip itself.
@@ -162,7 +169,7 @@ func (x *X11Clipboard) Write(
 			return ctx.Err()
 		}
 
-		return errors.Join(ErrUnavailable, waitErr)
+		return errors.Join(clipboard.ErrUnavailable, waitErr)
 	}
 
 	return nil

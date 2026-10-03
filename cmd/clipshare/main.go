@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard/x11"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/config"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
@@ -92,7 +93,7 @@ func main() {
 	log.Printf("clipshare node ID: %s", nodeID)
 
 	// Initialize the native OS clipboard implementation.
-	board := &clipboard.X11Clipboard{}
+	board := &x11.Clipboard{}
 
 	// Initialize the synchronization engine.
 	engine := syncengine.NewEngine(

@@ -1014,6 +1014,46 @@ observed event.**
 
 ---
 
+## 2026-10-03 — M2.6 The six weak tests are fixed (each shown to be falsifiable)
+
+**What was wrong:** six tests asserted an absence after a fixed sleep, so each could pass without the code under
+test ever running. Five guarded security behaviour; the worst was the end-to-end replay check (`sleep 400ms`, then
+"the clipboard is unchanged"), which would have passed with replay protection broken if the daemon was merely slow.
+**The rule applied to all six:** replace "wait, then assert absence" with a *positive synchronization point that proves
+the input was processed and then rejected*, and only then assert the absence. Observe the rejection (a log event, a
+counter, a returned error, an ordering guarantee), not the missing effect.
+*(The "crypto hostile-input check" in the task is the e2e hostile-input check, which feeds a wrong-password message,
+garbage ciphertext and a v1-style message to the real daemon.)*
+
+| # | Test | Positive event now awaited | Falsified by (test FAILS), then restored |
+|---|---|---|---|
+| 1 | e2e replay (`TestDaemonSurvivesHostileInput`) | daemon logs `replayed message rejected` for the redelivered frame (and a send is logged for the user's copy, instead of a sleep) | replay check disabled -> "timed out waiting for the replayed frame to be rejected". **Slow daemon + broken replay: the OLD test PASSED (false green), the new one FAILS.** |
+| 2 | e2e hostile input (same function) | per-input barrier on logged outcomes (6 dropped frames, 4 crypto rejections, 1 apply failure, exact counts); UDP: a genuine signed peer starting *after* the hostile datagrams, seen as a send to `peers=1` | beacon auth skipped -> "forged beacon registered ... peers=2"; rejection that does not stop processing -> "apply failures = 4, want 1" |
+| 3 | discovery hostile beacons | a genuine beacon sent after the hostile ones is registered (single in-order UDP reader), then exactly one peer in the table | beacon auth skipped -> table holds `evil` + `friend` |
+| 4 | transport idle flood | the reject counter rises for the legitimate connection itself | admission caps disabled -> fails (at its earlier "excess rejected" wait; see caveat) |
+| 5 | transport garbage input | `Limits.OnFrameError` fires once per input; each is a barrier before the next | unknown frame format accepted -> fails at the unknown-format input |
+| 6 | never sends READY | fake systemd socket drained **synchronously** after the daemon exited (a sendto is queued before it returns, so the queue is complete); also asserts exit status 78 and the reason | `Ready()` called before validation -> "sent READY=1: [READY=1]" |
+
+**Production change needed for #5 (and #2):** `transport.Limits.OnFrameError` (+ a debug log "dropped invalid frame").
+The server used to drop invalid frames with a bare `return`, so *nothing observable happened*, which is why the old tests
+could only sleep. A principle worth keeping: **if a test needs to wait for a rejection and the code emits no event
+for it, add the event; do not lengthen the wait.**
+**Details worth recording:**
+- One hostile input (`{0,0,0,1,1}`, a valid frame with empty data) is *not* a frame error: it reaches decryption and is
+  rejected there. The first version of the barrier would have mis-counted it; the barrier counts every outcome kind.
+- Log lines are quoted slog text (`msg="sending encrypted clipboard item" ... peers=1`); a substring check written
+  against the unquoted message failed the first run. The assertions now inspect matching lines.
+- The slow-daemon mutant was built by hand (a 1.5 s delay after the first applied message plus the disabled replay
+  check) and never committed.
+**Caveats (honest):** the caps-disabled mutant for #4 fails at the older wait in that test, so it does not isolate the new
+assertion on its own; the new assertion (the legitimate connection is refused) is exercised only when the caps work.
+Mutants for security-critical code were applied to a working tree and restored; `git status` was clean afterwards.
+**Stability evidence (this machine):** `go test -race -count=20 ./...` passes (e2e alone 99.7 s for 20 runs);
+`-count=5` of transport, discovery and e2e passes with 16 busy-loop processes competing for the CPU.
+**Pattern for review:** an assertion of absence is only valid after an observed event proving the input was handled.
+
+---
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated
@@ -1028,6 +1068,6 @@ observed event.**
 - ~~No sd_notify~~ — done in M2.5.4.
 - ~~Copies made before first discovery are silently lost~~ — fixed in M2.5.2.
 - `transport.Server` handler does not receive the remote address, so "Received/rejected" logs cannot name the peer.
-- Six tests with the "sleep, then assert nothing happened" shape (see the dedicated entry above); the replay e2e check is the priority.
+- ~~Six tests with the "sleep, then assert nothing happened" shape~~ — all fixed and shown falsifiable in M2.6.
 - OPEN QUESTION: the 30 s hold TTL (entry above). UX papercut: identical re-copies are not detected (entry above).
 - Consolidated list of everything still open: `docs/STATUS.md`.

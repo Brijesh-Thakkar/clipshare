@@ -102,7 +102,7 @@ func (m *mockClipboard) Get() clipboard.Item {
 
 type testNode struct {
 	id        string
-	password  string
+	cipher    *clipcrypto.Cipher
 	clipboard *mockClipboard
 	engine    *syncengine.Engine
 	server    *transport.Server
@@ -119,6 +119,14 @@ func newTestNode(t *testing.T, id, password, udpListenAddr, bcastTargetAddr stri
 	t.Helper()
 
 	board := newMockClipboard()
+
+	cph, err := clipcrypto.NewCipherWithParams(
+		password,
+		clipcrypto.Params{Time: 1, MemoryKiB: 64, Threads: 1},
+	)
+	if err != nil {
+		t.Fatalf("node %s: cipher: %v", id, err)
+	}
 
 	server := transport.NewServer("127.0.0.1:0")
 
@@ -137,6 +145,8 @@ func newTestNode(t *testing.T, id, password, udpListenAddr, bcastTargetAddr stri
 		bcastTargetAddr,
 	)
 
+	registry.SetAuthenticator(cph.BeaconAuth())
+
 	engine := syncengine.NewEngine(
 		board,
 		50*time.Millisecond,
@@ -144,7 +154,7 @@ func newTestNode(t *testing.T, id, password, udpListenAddr, bcastTargetAddr stri
 
 	return &testNode{
 		id:        id,
-		password:  password,
+		cipher:    cph,
 		clipboard: board,
 		engine:    engine,
 		server:    server,
@@ -170,7 +180,7 @@ func (n *testNode) start(t *testing.T) {
 		defer n.wg.Done()
 
 		_ = n.server.Serve(n.ctx, func(item clipboard.Item) {
-			decrypted, err := clipcrypto.Decrypt(item.Data, n.password)
+			decrypted, _, err := n.cipher.Decrypt(item.Data, string(item.Format))
 			if err != nil {
 				return
 			}
@@ -189,7 +199,7 @@ func (n *testNode) start(t *testing.T) {
 		defer n.wg.Done()
 
 		_ = n.engine.StartWatcher(n.ctx, func(item clipboard.Item) {
-			encrypted, err := clipcrypto.Encrypt(item.Data, n.password)
+			encrypted, err := n.cipher.Encrypt(item.Data, clipcrypto.SenderID{}, string(item.Format))
 			if err != nil {
 				return
 			}

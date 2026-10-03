@@ -3,17 +3,61 @@
 [![Go Version](https://img.shields.io/badge/Go-1.24-00ADD8?style=flat&logo=go)](https://golang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**ClipShare** is a zero-trust, peer-to-peer clipboard synchronization daemon designed for local networks (LAN). It automatically discovers active peers on your network via UDP broadcasts and securely streams end-to-end encrypted clipboard payloads over TCP.
+**ClipShare** is a peer-to-peer clipboard synchronization daemon for local networks (LAN). It discovers peers via UDP broadcast and sends clipboard payloads over TCP, encrypted with a pre-shared password (see the security notice below).
 
 ---
 
 ## Features
 
-- **Zero-Trust Security**: End-to-end encryption using **AES-256-GCM** with key derivation via **Argon2id**. Plaintext clipboard contents never touch the network interface.
+- **Shared-password encryption**: clipboard payloads are encrypted with **AES-256-GCM** using a key derived from a pre-shared password, so plaintext does not cross the network. See the security notice below for what this does and does not protect.
 - **Zero-Configuration Discovery**: Automatic peer discovery using local UDP broadcasting. Nodes dynamically enter and exit the peer registry without a centralized server.
 - **Deduplication Engine**: Built-in state engine to eliminate sync loops and redundant network writes.
 - **Flexible Configuration**: Cascading configuration hierarchy supporting defaults, YAML configuration files, and CLI flags.
 - **Boundary Protections**: Strict maximum payload size bounds to prevent memory exhaustion attacks.
+
+---
+
+## Security model (read before use)
+
+ClipShare uses a **shared password**. Every device knows the same password;
+there are no per-device identities. See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)
+for the full picture and [`SECURITY.md`](SECURITY.md) to report a vulnerability.
+
+**What it does:**
+
+- Encrypts and authenticates clipboard messages with AES-256-GCM. The key comes
+  from your password via Argon2id (64 MiB, 3 passes), derived once at startup,
+  then HKDF.
+- Rejects tampered, replayed (timestamp window plus seen-message cache) and
+  stale messages, and authenticates peer-discovery beacons with an HMAC.
+- Limits connections, message sizes and peers so a hostile LAN host cannot
+  easily exhaust the daemon.
+
+**What it does not do:**
+
+- **Anyone with the password is fully trusted.** No per-device authorization
+  and no revocation: changing the password re-keys every device.
+- **No forward secrecy:** a leaked password decrypts previously captured traffic.
+- **Your password must be strong.** The Argon2id salt is a fixed constant (all
+  devices share only the password), so a short or common password can be
+  guessed offline from a captured message. **Use 20+ random characters.**
+- Device clocks must agree to within about 60 seconds.
+- Only plain text is synchronised, and it is written into your clipboard as-is:
+  treat pasted content from any peer as untrusted.
+- This version is **not wire-compatible** with earlier versions.
+- Behaviour across two real machines has not yet been verified on real hardware.
+
+**Keep the password off the command line.** `-password` is deprecated: it is
+visible to other users via `ps` and stays in your shell history. Use a file:
+
+```bash
+umask 077
+head -c 24 /dev/urandom | base64 > ~/.config/clipshare/password   # same file content on every device
+chmod 600 ~/.config/clipshare/password
+```
+
+ClipShare refuses to start if the file is readable by group/others or not owned by you.
+`-password-file -` reads the password from standard input.
 
 ---
 
@@ -25,7 +69,7 @@
 |                                                                                   |
 |  +------------------+         +------------------+         +-------------------+  |
 |  |  OS Clipboard    | <-----> |   Sync Engine    | <-----> | Crypto Subsystem  |  |
-|  | (X11/Wayland/etc)|         |  (Deduplication) |         | (AES-GCM/Argon2id)|  |
+|  | (X11/Wayland/etc)|         |  (Deduplication) |         | (AES-256-GCM)|  |
 |  +------------------+         +------------------+         +-------------------+  |
 |                                                                      |            |
 |                                                                      v            |
@@ -78,7 +122,7 @@ go build -o bin/clipshare ./cmd/clipshare
 Run ClipShare on two or more devices connected to the same local network using a matching pre-shared password:
 
 ```bash
-./bin/clipshare -password "your-secure-preshared-key"
+./bin/clipshare -listen :9090 -password-file ~/.config/clipshare/password
 ```
 
 Once launched, copy text on Device A, and it will automatically decrypt and apply to Device B's clipboard within milliseconds.
@@ -102,7 +146,8 @@ ClipShare follows a 3-layer configuration hierarchy:
 | `-max-payload-size` | `10485760` (10MB)      | Maximum allowed clipboard item size in bytes         |
 | `-log-level`        | `info`                 | Logging verbosity (`debug`, `info`, `warn`, `error`) |
 | `-config`           | *None*                 | Path to optional YAML configuration file             |
-| `-password`         | *None*                 | **Required.** Pre-shared key for network encryption  |
+| `-password-file`    | *None*                 | **Required (or `-password`).** File holding the shared password (mode 0600); `-` reads stdin |
+| `-password`         | *None*                 | **Deprecated, insecure** (visible in `ps`/history). Use `-password-file` |
 
 ### YAML Configuration File
 
@@ -120,7 +165,7 @@ log_level: debug
 Run with the configuration file:
 
 ```bash
-./bin/clipshare -config config.yaml -password "your-secure-preshared-key"
+./bin/clipshare -config config.yaml -password-file ~/.config/clipshare/password
 ```
 
 ---
@@ -149,13 +194,13 @@ go test -v -race ./test/e2e/...
 clipshare/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml             # GitHub Actions CI pipeline
+│       └── go.yml             # GitHub Actions CI pipeline
 ├── cmd/
 │   └── clipshare/             # Daemon entry point (main.go)
 ├── pkg/
 │   ├── clipboard/             # OS clipboard abstractions
 │   ├── config/                 # YAML/CLI cascading configuration loader
-│   ├── crypto/                 # AES-256-GCM & Argon2id encryption package
+│   ├── crypto/                 # AES-256-GCM encryption package
 │   ├── discovery/              # UDP peer discovery registry and beaconing
 │   ├── sync/                   # De-duplication and state synchronization engine
 │   └── transport/              # Length-prefixed TCP streaming client/server

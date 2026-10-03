@@ -2,23 +2,88 @@ package discovery
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 )
 
 const (
 	BeaconInterval = 3 * time.Second
-	PeerTTL         = 10 * time.Second
+	PeerTTL        = 10 * time.Second
 
 	sweepInterval = time.Second
 )
 
+// Beacon is the UDP announcement. TS and MAC are set when the registry has
+// an Authenticator; see signingInput.
 type Beacon struct {
 	ID   string `json:"id"`
 	Addr string `json:"addr"`
+	TS   int64  `json:"ts,omitempty"`  // unix seconds
+	MAC  string `json:"mac,omitempty"` // hex HMAC over signingInput
+}
+
+const (
+	// maxBeaconSize bounds what we will parse from an unauthenticated
+	// datagram. Real beacons are well under 200 bytes.
+	maxBeaconSize = 1024
+	// maxFieldLen bounds each string field.
+	maxFieldLen = 128
+	// MaxPeers bounds registry memory. With authentication only password
+	// holders can occupy slots.
+	MaxPeers = 64
+	// beaconSkew is the accepted difference between a beacon's timestamp
+	// and our clock.
+	beaconSkew = 60 * time.Second
+)
+
+// Authenticator signs and verifies beacons (implemented by
+// crypto.BeaconAuth). A nil Authenticator disables beacon authentication.
+type Authenticator interface {
+	Sign(msg []byte) []byte
+	Verify(msg, mac []byte) bool
+}
+
+var errBadBeacon = errors.New("malformed beacon")
+
+// signingInput is the exact byte string that is MACed. Fields are
+// length-prefixed so no two different beacons share an encoding.
+func (b Beacon) signingInput() []byte {
+	return []byte(fmt.Sprintf("clipshare-beacon-v2|%d:%s|%d:%s|%d",
+		len(b.ID), b.ID, len(b.Addr), b.Addr, b.TS))
+}
+
+func validField(s string) bool {
+	if s == "" || len(s) > maxFieldLen {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// parseBeacon parses one unauthenticated datagram. It never panics and
+// rejects oversized, malformed or control-character input.
+func parseBeacon(data []byte) (Beacon, error) {
+	var b Beacon
+	if len(data) == 0 || len(data) > maxBeaconSize {
+		return b, errBadBeacon
+	}
+	if err := json.Unmarshal(data, &b); err != nil {
+		return Beacon{}, errBadBeacon
+	}
+	if !validField(b.ID) || !validField(b.Addr) || len(b.MAC) > 128 {
+		return Beacon{}, errBadBeacon
+	}
+	return b, nil
 }
 
 type Peer struct {
@@ -32,6 +97,9 @@ type Registry struct {
 	tcpAddr       string
 	listenAddr    string
 	broadcastAddr string
+
+	auth Authenticator
+	now  func() time.Time
 
 	mu    sync.RWMutex
 	conn  *net.UDPConn
@@ -52,7 +120,14 @@ func NewRegistry(
 		listenAddr:    listenAddr,
 		broadcastAddr: broadcastAddr,
 		peers:         make(map[string]Peer),
+		now:           time.Now,
 	}
+}
+
+// SetAuthenticator makes the registry sign outgoing beacons and drop
+// incoming ones that do not verify. Call before Start.
+func (r *Registry) SetAuthenticator(a Authenticator) {
+	r.auth = a
 }
 
 func (r *Registry) Start(ctx context.Context) error {
@@ -153,6 +228,11 @@ func (r *Registry) sendBeacon(ctx context.Context) {
 		Addr: r.tcpAddr,
 	}
 
+	if r.auth != nil {
+		beacon.TS = r.now().Unix()
+		beacon.MAC = hex.EncodeToString(r.auth.Sign(beacon.signingInput()))
+	}
+
 	data, err := json.Marshal(beacon)
 	if err != nil {
 		return
@@ -175,7 +255,9 @@ func (r *Registry) sendBeacon(ctx context.Context) {
 }
 
 func (r *Registry) listenLoop(ctx context.Context) {
-	buffer := make([]byte, 64*1024)
+	// One byte larger than the limit so oversized datagrams are detectable
+	// (a bigger datagram is truncated to len(buffer)).
+	buffer := make([]byte, maxBeaconSize+1)
 
 	for {
 		r.mu.RLock()
@@ -188,7 +270,7 @@ func (r *Registry) listenLoop(ctx context.Context) {
 
 		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 
-		n, _, err := conn.ReadFromUDP(buffer)
+		n, src, err := conn.ReadFromUDP(buffer)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -201,14 +283,60 @@ func (r *Registry) listenLoop(ctx context.Context) {
 			return
 		}
 
-		var beacon Beacon
-
-		if err := json.Unmarshal(buffer[:n], &beacon); err != nil {
+		beacon, err := parseBeacon(buffer[:n])
+		if err != nil {
 			continue
 		}
 
-		r.registerBeacon(beacon)
+		r.registerBeaconFrom(beacon, src)
 	}
+}
+
+// registerBeaconFrom registers a beacon received from src.
+//
+// The advertised host is deliberately discarded: a node that listens on
+// ":9090" advertises ":9090", which is meaningless (and dials itself) on
+// the receiving machine. Only the port is taken from the beacon; the host
+// is the UDP packet's source IP, which is where the peer is reachable.
+func (r *Registry) registerBeaconFrom(beacon Beacon, src *net.UDPAddr) {
+	if src == nil || src.IP == nil || src.IP.IsUnspecified() || src.IP.IsMulticast() {
+		return
+	}
+
+	if r.auth != nil && !r.verify(beacon) {
+		return
+	}
+
+	_, portStr, err := net.SplitHostPort(beacon.Addr)
+	if err != nil {
+		return
+	}
+
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return
+	}
+
+	beacon.Addr = net.JoinHostPort(src.IP.String(), strconv.FormatUint(port, 10))
+
+	r.registerBeacon(beacon)
+}
+
+// verify checks the MAC and freshness of an incoming beacon.
+//
+// Residual risk: a beacon replayed within beaconSkew from another host is
+// accepted, but it can only make us send (encrypted) data to that host's
+// IP for one beacon interval; it cannot inject clipboard content.
+func (r *Registry) verify(b Beacon) bool {
+	mac, err := hex.DecodeString(b.MAC)
+	if err != nil || len(mac) == 0 {
+		return false
+	}
+	if !r.auth.Verify(b.signingInput(), mac) {
+		return false
+	}
+	age := r.now().Sub(time.Unix(b.TS, 0))
+	return age <= beaconSkew && age >= -beaconSkew
 }
 
 func (r *Registry) registerBeacon(beacon Beacon) {
@@ -226,6 +354,10 @@ func (r *Registry) registerBeacon(beacon Beacon) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if _, known := r.peers[beacon.ID]; !known && len(r.peers) >= MaxPeers {
+		return
+	}
 
 	r.peers[beacon.ID] = Peer{
 		ID:       beacon.ID,

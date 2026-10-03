@@ -1,0 +1,437 @@
+# ClipShare Engineering Decisions Log
+
+Append-only. Each entry: Context / Options / Decision / Why / Consequences.
+Bugs noticed but intentionally not fixed live in "Deferred findings" at the bottom.
+
+---
+
+## 2026-09-30 — M0 baseline inventory (what the code does TODAY)
+
+**Context:** The README and the design brief describe features that differ
+from the code. Before hardening anything, this records reality, from reading
+every file in `cmd/` and `pkg/`.
+
+**Baseline results (this machine: Linux, Go 1.26.0, DISPLAY=:0 present):**
+`go build`, `go vet`, `go test`, `go test -race` all pass. Coverage measured
+with `go test -count=1 -cover` (measurement, not a target):
+
+| package | coverage |
+|---|---|
+| pkg/clipboard | 47.5% (real-xclip tests skip when no DISPLAY/xclip) |
+| pkg/config | 93.2% |
+| pkg/crypto | 83.3% |
+| pkg/discovery | 84.1% |
+| pkg/protocol | 85.0% |
+| pkg/sync | 83.3% (was 88.1% in a cached run; timing-dependent tests, see Deferred) |
+| pkg/transport | 73.1% |
+| cmd/clipshare | 0% (no tests) |
+
+**Package inventory (actual behavior):**
+
+- `cmd/clipshare/main.go` — parses its OWN flags with the stdlib `flag`
+  package. It does **not** import `pkg/config` at all. Real flags:
+  `-listen` (REQUIRED, no default), `-bcast` (default `255.255.255.255:9999`),
+  `-bcast-listen` (`:9999`), `-password` (REQUIRED), `-interval` (500ms).
+  There is no `-config`, `-log-level`, or `-max-payload-size` flag. Uses the
+  std `log` package (no levels). Node ID = 8 random bytes hex, regenerated on
+  every start. One goroutine per TCP server, one for the watcher.
+- `pkg/config` — a complete, well-tested cascading loader (defaults → YAML →
+  flags). **Dead code**: nothing calls it. Its defaults (`:9090`, 250ms→500ms,
+  max payload 1 MiB) disagree with main.go and README.
+- `pkg/crypto` — AES-256-GCM with random 12-byte nonce, `nonce||ct||tag`.
+  **Key = SHA-256(password). No Argon2id, no salt, no iteration cost.**
+  The key is re-derived on every Encrypt and every Decrypt call. AAD is nil.
+  `golang.org/x/crypto` is not a dependency. Wrong password and corrupted
+  data both return `ErrInvalidPassword`.
+- `pkg/protocol` — (not mentioned in the brief) frame format
+  `[u32 len][u8 format][data]`. Only format 0x01 (text). Hardcoded 10 MiB cap,
+  checked BEFORE allocation (good). No magic, no version, no flags.
+- `pkg/transport` — one TCP connection per clipboard item, one frame per
+  connection, 5s read deadline (server) / dial + write deadline (client).
+  Accept loop spawns an unbounded goroutine per connection: **no
+  concurrent-connection cap, no per-peer rate limit.** The handler (which runs
+  decrypt + an xclip subprocess) runs synchronously in the connection goroutine.
+- `pkg/discovery` — UDP broadcast JSON beacon `{id, addr}` every 3s; peers
+  expire after 10s. Beacons are **unauthenticated**, the peer map is
+  **unbounded** (64 KiB read buffer, any spoofed ID adds an entry), and any
+  sender can overwrite an existing peer's entry by reusing its ID.
+- `pkg/sync` — polls `Read` every interval, SHA-256s the whole payload every
+  tick, suppresses duplicates and remote echoes. Text only. Read errors are
+  silently swallowed.
+- `pkg/clipboard` — `xclip -selection clipboard -o/-i`. Text only. Spawns one
+  process per poll (4/sec at 250ms).
+- `test/e2e` — multi-node tests on loopback.
+- CI is `.github/workflows/go.yml` (README says `ci.yml`).
+
+**README vs reality — gaps found:**
+
+1. "Argon2id" — false; it is plain SHA-256 (CRITICAL, M1 item 2).
+2. "Zero-Trust" — inaccurate for a shared-secret model (M1 item 10).
+3. `-config`, `-log-level`, `-max-payload-size` flags — do not exist.
+4. Defaults `:9090` / `:9091` / 250ms — real defaults are none / `:9999` / 500ms.
+5. `./bin/clipshare -password X` alone — does not start; `-listen` is required.
+6. YAML keys in README (`listen`, `bcast`, `interval`) don't match `pkg/config`
+   (`listen_addr`, `bcast_addr`, `poll_interval`), and config isn't wired anyway.
+7. "Wayland" in the architecture diagram — only X11/XWayland via xclip.
+8. `pkg/protocol` and `LICENSE` — README links a LICENSE file that doesn't exist.
+
+**Decision:** Fix the things that were outright broken now (below); record the
+README gaps and fix them in M1 (security wording) and M5 (accuracy pass).
+Wiring `pkg/config` into main is deferred until M1 item 1 settles the secret
+interface, since both touch main's flag handling.
+
+**Consequences:** README must not be trusted until M5.
+
+---
+
+## 2026-09-30 — M0 fix: tracked binary and .gitignore
+
+**Context:** A 4 MB ELF `clipshare` binary was tracked in git; `.gitignore`
+contained `go.mod` instead of the binary.
+**Options:** (a) rewrite history to purge the binary; (b) untrack going forward.
+**Decision:** (b). **Why:** rules forbid rewriting published history; the
+binary is old and harmless to remove from HEAD. **Consequences:** the blob
+stays in history (repo size); if that matters, the owner can decide on a
+`git filter-repo` themselves.
+
+## 2026-09-30 — M0 fix: beacon advertised an undialable address (CRITICAL for real use)
+
+**Context:** Beacons carry `Addr = -listen` verbatim. With `-listen :9090`
+peers stored `:9090` and dialed it → they dial themselves. Cross-machine sync
+could not work; loopback e2e tests passed because they use `127.0.0.1:port`.
+**Options considered:** (a) advertise a detected LAN IP (interface guessing is
+fragile with docker0, VPNs, multiple NICs); (b) receiver uses the UDP packet's
+source IP + advertised port; (c) require users to pass a full IP to `-listen`.
+**Decision:** (b). **Why:** the source IP is by construction an address that
+reached us; zero configuration; also stops a beacon from naming an arbitrary
+third-party host. **Consequences:** a node behind NAT/multi-homed with an
+asymmetric route may be reachable on a different IP than its beacon source
+(rare on a LAN). The port is still attacker-chosen — addressed in M1 item 6.
+
+## 2026-09-30 — M0 fix: CI toolchain pin
+
+CI pinned Go 1.24 while go.mod says 1.25.0. Now `go-version-file: go.mod`,
+plus a gofmt check (files had drifted unformatted). Deferred to M5: coverage
+upload, arm64 matrix, replacing the darwin build (the clipboard backend is
+X11-only, so a darwin binary compiles but cannot work).
+
+---
+
+## 2026-09-30 — GATE A deferred: cross-machine sync is UNVERIFIED
+
+**Context:** The owner has no second machine available. **Decision:** GATE A is
+DEFERRED, not passed. Discovery (UDP broadcast across a real switch/AP, Wi-Fi
+client isolation, firewalls) and the source-IP beacon fix have only been
+exercised on loopback. **Consequences:** `scripts/lan-test.sh` stays ready;
+it MUST be run before any release tag. Every M1 network claim below is
+loopback-verified only.
+
+## 2026-09-30 — M1.0 README security claims corrected first
+
+README said "Zero-Trust" and "Argon2id"; both false. Corrected before any
+crypto work, with a weak-KDF warning, because misleading users is a live harm
+whereas the code fix takes time. (The commit was amended once, immediately
+and before anything was pushed, to catch a missed sentence on line 6; that
+amend is a deviation from the "never amend" rule and is disclosed here.)
+
+## 2026-09-30 — Secret input: `-password-file` (GATE B, decided by owner)
+
+**Context:** `-password` leaks via shell history and `/proc/<pid>/cmdline`.
+**Options considered:** (1) 0600 file with permission+owner check;
+(2) env var (visible via `/proc/<pid>/environ` to same-uid, `systemctl show`,
+inherited by children); (3) stdin prompt only (unusable for a daemon);
+(4) OS keyring / libsecret (needs cgo or a D-Bus dependency, and is absent on
+headless/systemd-without-session setups).
+**Decision:** (1) plus `-` for stdin piping; `-password` kept but loudly
+deprecated. **Why:** works headless, works with systemd `LoadCredential=`
+(which materialises a 0400 file owned by the service user), no new deps.
+**Consequences:** the file check is `fstat` on the opened descriptor (no
+check/use race). Keyring is a possible future option; tradeoff: better UX on
+desktops, but cgo/libsecret dependency and no headless story. A same-uid
+attacker can still read the file; that is inherent and out of scope.
+
+## 2026-09-30 — Tracked: pkg/config is dead code (own milestone after M1)
+
+`main.go` never imports `pkg/config`; README documents `-config`,
+`-log-level`, `-max-payload-size` which do not exist. To be wired up as a
+separate milestone after M1 because it changes the CLI surface. NOT to be
+tangled into security commits.
+
+---
+
+## 2026-09-30 — M1.2 Argon2id key derivation (BREAKING wire change, envelope v2)
+
+**Context:** key was `SHA-256(password)`, re-derived per message: unsalted,
+unstretched. **Measured** (i5-13420H, Go 1.26, single derivation): SHA-256
+≈ 230 ns; Argon2id(t=3, m=64 MiB, p=4) ≈ 42.5 ms → ~185,000× more work per
+password guess on CPU, and memory-hardness widens the gap further on GPUs/ASICs.
+**Options for parameters:** OWASP minimum (19 MiB, t=2, p=1: 17.8 ms measured);
+RFC 9106 second recommendation (64 MiB, t=3, p=4: 42.5 ms). **Decision:** the
+RFC 9106 option. **Why:** derivation happens once at startup, so ~43 ms is free
+for us but costly per attacker guess; 64 MiB is fine on a Raspberry Pi class
+device. Not yet measured on such a device (unverified).
+**Salt (the honest tradeoff):** all peers know only the password, so the salt
+cannot be random per node. We use a fixed application salt
+(`clipshare/v2/argon2id/psk-salt`). It gives domain separation but NOT
+per-user uniqueness: an attacker can precompute one table of
+(common password → key) that works against *every* ClipShare deployment.
+Argon2id cost limits that (each entry ≈ 43 ms + 64 MiB), but the real defence
+is a long random password. Alternatives rejected for now: user-supplied
+"network name" salt (extra config that users will leave at default); salt
+transmitted in the clear by the first node (requires a handshake and lets an
+attacker force weaker salts; needs a real protocol = the future Noise work).
+**HKDF:** master key → HKDF-SHA256 with a purpose string gives the message key,
+so future sub-keys (e.g. per-session keys, M1.4) are independent of each other.
+**Dependency note:** added `golang.org/x/crypto` (argon2; not in stdlib) and its
+transitive `golang.org/x/sys`. Pinned to v0.45.0 because newer releases raise
+go.mod's minimum Go to 1.26. `crypto/hkdf` is stdlib (Go ≥1.24), so no x/crypto/hkdf.
+**BREAKING:** envelope is now `[0x02][nonce][ct][tag]`. v1 peers cannot
+interoperate (v1 → v2: "unsupported version"/auth failure; v2 → v1: auth failure).
+The Cipher type replaces package-level Encrypt/Decrypt, so the crypto and e2e
+tests were mechanically adapted to the new API (assertions unchanged).
+**Consequences:** startup takes ~50 ms + 64 MiB transient. Coverage of pkg/crypto
+dipped 83.3% → 80.0% (unreachable stdlib-error branches); revisited in M1.9.
+
+---
+
+## 2026-09-30 — M1.3 AAD binds version, sender and format
+
+**Context:** AAD was nil, so the frame's format field and any header data were
+unauthenticated relative to the ciphertext. **Options:** (a) bind the wire
+format *byte*; (b) bind the MIME *string* (`clipboard.Format`). **Decision:** (b),
+length-prefixed: `AAD = version || sender(8) || len(format)(2) || format`.
+**Why:** the transport layer hands the crypto layer a `clipboard.Item` whose
+format is the string; binding the string avoids crypto importing protocol and
+keeps working as formats are added in M3. Length-prefixing prevents field
+ambiguity. **Honest scope:** today only one format exists, so a format-flip is
+latent until M3 adds images; the fix lands first so M3 cannot ship without it.
+Verified by mutation: replacing the AAD with nil fails the new tests.
+**Sender identity caveat:** the 8-byte sender is authenticated *as unmodified*
+but not *as genuine*: any password holder can put any SenderID in a message
+(PSK model). It is a label for replay tracking (M1.5) and logs, not an
+authorization mechanism. Real per-device identity is the future Noise work.
+**Consequences:** envelope is now `[0x02][sender 8][nonce 12][ct][tag]` (still v2:
+v2 is unreleased, evolving it inside M1 is not a further break).
+
+---
+
+## 2026-09-30 — M1.4 Nonce management: keep random 96-bit nonces (analysis)
+
+**Context:** one shared key, many independent senders, no coordination. AES-GCM
+requires every (key, nonce) pair to be used at most once.
+**What nonce reuse breaks (why this matters):** two messages under the same key
+and nonce leak the XOR of their plaintexts (keystream reuse), and the two tags
+let an attacker solve for the GHASH authentication key H, after which they can
+**forge valid messages** and so inject arbitrary clipboard contents to every
+peer. It is catastrophic, not a graceful degradation.
+**Options:** (a) random 96-bit nonce per message; (b) counter nonce per sender —
+unsafe across senders unless each has a unique prefix, and a 12-byte nonce
+leaves no room for a collision-safe random prefix plus a useful counter
+(a 32-bit random prefix collides between two senders with p≈2^-32 *per pair*,
+which is far worse than option (a)); (c) per-sender-session subkeys via HKDF
+with a counter nonce (unique by construction, extra header + state);
+(d) XChaCha20-Poly1305 (192-bit nonce) — rejected: AES-256-GCM is the accepted v1 baseline.
+**Birthday bound for (a):** p ≈ n² / 2^97 for n total messages under one key.
+n = 2^25 (3.4×10^7: e.g. 10 devices × 1000 copies/day for 10 years) gives
+≈2^-47 (~7×10^-15). NIST SP 800-38D caps random-nonce use at 2^32 invocations
+(p ≤ 2^-33). A clipboard tool copying at human speed cannot approach that.
+**Decision:** keep (a). Not unsafe for this workload, so no change is warranted;
+(c) would add complexity and state for no meaningful gain. **Consequences:**
+(1) the key must be rotated (password change) long before 2^32 messages —
+irrelevant in practice but recorded as the limit; (2) a broken system RNG would
+be catastrophic: `Encrypt` returns an error rather than proceeding if
+`crypto/rand` fails (Go's crypto/rand does not fall back to weak sources).
+A concurrency test (8 senders × 5000 messages) locks in uniqueness.
+
+---
+
+## 2026-09-30 — M1.5 Replay protection: authenticated timestamp + seen-nonce cache
+
+**Demonstrated first:** `TestReplayedMessageIsRejected` was written against the
+pre-fix code and failed: "VULNERABLE: replayed message was accepted a second
+time". Anyone who recorded one frame could re-send it forever and overwrite the
+victim's clipboard (needs no password, only a packet capture).
+**Options:** (a) per-sender monotonically increasing sequence numbers with a
+sliding window; (b) timestamp window + cache of recently seen (nonce, sender);
+(c) both. **Decision:** (b). **Why:** (a) needs per-sender state that resets on
+restart, so restarts need session ids or persisted counters, and a captured
+frame from a sender's *previous* run replays fine unless a timestamp also
+exists — so (a) needs (b) anyway. (b) needs no counters: peer restarts and
+out-of-order delivery are non-issues by construction. The random nonce already
+is a unique message id, and a timestamp is needed for M3's last-writer-wins.
+**Design:** 8-byte unix-ms timestamp in the envelope, covered by the AAD (a
+tampered timestamp fails the tag). After authentication only, the receiver
+requires |now − ts| ≤ 60 s (`DefaultMaxSkew`) and rejects a (nonce, sender) seen
+within the window. Entries live 2×skew (a message is acceptable for up to that
+long after first acceptance), are purged lazily, and the cache is capped at 4096
+entries. **When full it fails closed** (rejects) instead of evicting, since
+evicting a live entry would reopen a replay hole. Unauthenticated traffic can
+never fill it because the check runs after AEAD verification.
+**Handled:** restarts of the sender (no counters), out-of-order delivery,
+±30 s skew tolerated, ±2 min rejected with an error that says "check clocks",
+tampered timestamps, concurrent duplicate delivery (exactly one accepted, run
+under -race).
+**KNOWN LIMITATION (pinned by a test):** the cache is in memory. After the
+*receiver* restarts, a capture still inside the 60 s window can be replayed once.
+Persisting the cache would close it but adds disk state to a tool that promises
+none; 60 s and one replay of already-old clipboard content was judged acceptable.
+Also: machines whose clocks differ by more than 60 s will refuse each other's
+messages (loudly). NTP is effectively required.
+**Consequences:** envelope grew by 8 bytes: `[0x02][sender 8][ts 8][nonce 12][ct][tag]`.
+`Cipher` is now stateful on the receive side; use one per process.
+
+---
+
+## 2026-09-30 — M1.6a Hostile-peer limits on the TCP server
+
+**Context (audit):** deadlines existed (5 s read, dial and write), and the length
+prefix was checked before allocation, but: (1) the buffer was then allocated at
+the *declared* size — 10 MiB pinned per idle connection (test reproduced:
+10,493,272 B allocated for 4 B received; fixed separately); (2) unbounded
+goroutine per accepted connection; (3) no per-peer limits, so one host could
+occupy everything; (4) goroutines were not tracked, so `Serve` could return while
+handlers were still running (violates "no goroutine outlives its context").
+**Decision:** `transport.Limits` enforced before any crypto: 32 total
+connections, 4 per source IP, token bucket 5/s (burst 20) per IP, absolute 5 s
+per-frame read deadline (slow-drip defence), configurable max payload. The
+source table is capped at 4096 addresses (idle ones purged after 1 min); when
+truly full it refuses new sources rather than growing. Serve tracks connections,
+closes them on cancel and waits for handlers.
+**Why these numbers:** legitimate use is one short connection per clipboard
+change, from one peer at a time; 4/IP and 5/s cover fan-out and rapid copying
+with large margin. They are engineering defaults, not measurements.
+**Tradeoffs / limits:** limits are per source IP; behind NAT or a shared IP
+all clients share a bucket (irrelevant on a LAN). A single host that opens 4
+idle connections denies *that host's own* peers for ≤5 s but no one else;
+a distributed flood from many LAN addresses can still fill the 32 slots
+(each reaped after 5 s) — an availability, not confidentiality, risk that a
+LAN attacker can already cause by jamming the network. Rejections are logged
+at most once per 5 s with the source address and reason only.
+Every limit is verified by a mutation check (disabling the caps fails the tests).
+
+---
+
+## 2026-09-30 — M1.6b Hostile beacons: authenticate discovery with an HMAC
+
+**Context:** a beacon is an unauthenticated UDP datagram from an unknown party,
+and we dial what it says. Audit found: 64 KiB read buffer; unbounded peer map
+(memory growth by ID spoofing); any sender could overwrite an existing peer's
+entry by reusing its ID (peer hijack); no field validation. The earlier
+source-IP fix removed "dial any third-party IP" but a forged beacon could still
+redirect our clipboard traffic to the forger's own host.
+**Options:** (a) caps and validation only — cannot distinguish a real peer from
+a spoof, so a spoof flood evicts real peers from a bounded table; (b) HMAC every
+beacon with a key derived from the password, so only password holders can
+announce; (c) full handshake before trusting a peer — the future Noise work.
+**Decision:** (a)+(b). HMAC-SHA256 under an HKDF-separated key
+("clipshare v2 beacon auth key"), over a length-prefixed encoding of
+`id, addr, timestamp`; ±60 s freshness window; drop unsigned/forged beacons;
+1 KiB datagram cap, 128-byte field cap, control characters rejected, table
+capped at 64 peers, unusable source addresses (unspecified/multicast) ignored.
+`parseBeacon` is separate from the socket loop so it can be fuzzed (M1.9).
+**Residual risk (honest):** a genuine beacon captured and re-sent from another
+host within 60 s registers that host's IP under the real peer's ID for one
+beacon interval (3 s) — we would send that host our (still AES-GCM encrypted)
+message, and the real peer would miss it. It cannot inject or read clipboard
+content. Binding the beacon to the sender's source IP would stop it, but the
+sender cannot reliably know its own outward IP (multi-homed, docker bridges).
+Also: beacons are not encrypted, so the node id and TCP port are visible to the
+LAN (already true of any TCP listener).
+**BREAKING:** unsigned (v1-style) beacons are ignored by upgraded nodes; the
+peers must all upgrade together. Nodes without a password cannot join.
+**Not added:** a per-source UDP rate limit. Cost per datagram is one bounded
+JSON parse and (if it parses) one HMAC, microseconds; the limit would add state
+for an availability attack the LAN can already mount by saturating the link.
+
+---
+
+## 2026-09-30 — M1.8 Log audit
+
+**Method:** read every `log.*` / `fmt.Fprint*` call in `cmd/` and `pkg/` (26
+call sites) and traced each argument. Logged: node id (random), listen/broadcast
+addresses, byte counts (`len(...)`), peer addresses, durations, and sentinel
+error strings. Nothing logs `item.Data`, plaintext, ciphertext, the password,
+derived keys or the sender-supplied format. Error values reaching logs come from
+xclip exit status, `net` errors (addresses), and crypto sentinels
+(`ErrInvalidPassword`, `ErrReplay`, `ErrStaleMessage` ... — the stale error
+includes only a clock difference in seconds).
+**Fixed:** the wording "rejected unauthenticated payload" was misleading for
+replays and stale timestamps; it now reads "rejected incoming clipboard
+message: <reason>".
+**Guards added (regression, not proof):** (1) an AST test fails the build if any
+`log.*` call references identifiers such as `Data`, `plaintext`, `password`,
+`key` (allowing `len(...)`); verified to fire by injecting a leak. (2) the daemon
+process test asserts sentinel clipboard and password strings never appear in real
+output, including under hostile input.
+**Known gaps:** a Go runtime panic prints a stack trace, and `-password`
+remains on argv until removed. Received-message logs do not include the peer
+address because the handler signature does not carry it (see Deferred).
+
+---
+
+## 2026-09-30 — M1.9 Fuzzing results
+
+Targets: `FuzzReadFrame` (frame parser: never panics, output ≤ ceiling, any
+accepted frame re-encodes byte-for-byte), `FuzzParseBeacon` (parser plus
+registration; table bounded), `FuzzDecrypt` (arbitrary bytes and claimed
+format; seeds are valid messages so mutations reach header/AAD/replay code),
+`FuzzRoundTrip` (property: decrypt(encrypt(x)) == x, sender preserved, a
+different format is rejected).
+**Measured, this machine (i5-13420H, 12 threads; the four runs were concurrent,
+so per-target throughput is lower than a solo run), 120 s each, `-parallel 3`:**
+
+| target | executions | execs/s (avg-ish) | corpus growth | findings |
+|---|---|---|---|---|
+| FuzzReadFrame | 3,213,652 | (reported 0/s at end, ~27k/s mean) | 17 | none |
+| FuzzParseBeacon | 4,385,645 | ~22,000 | 302 | none |
+| FuzzDecrypt | 1,675,828 | ~8,600 | 7 | none |
+| FuzzRoundTrip | 653,711 | ~3,300 | 5 | none |
+
+**No crashes, no invariant violations.** Caveats: 2 minutes is a smoke-level
+run, not exhaustive assurance; `FuzzDecrypt` inputs almost never pass AEAD
+verification so it mainly covers the parse-before-authenticate path (by
+design nothing else is reachable without the key). The fuzz corpus lives in the
+Go build cache, not the repo; only seeds are committed. Longer runs (hours) are
+worth doing before a release. One of my own invariants (successful decrypt
+returns non-nil plaintext) was wrong for empty messages and was removed —
+a test bug, not a product bug.
+
+## 2026-09-30 — M1.10 Threat model and SECURITY.md
+
+`docs/THREAT_MODEL.md` lists assets, attackers (A1–A5), what each mitigation
+covers and which test proves it, and 12 explicit non-protections. `SECURITY.md`
+points to GitHub private vulnerability reporting. **Owner action needed:**
+confirm private vulnerability reporting is enabled on the repository (or supply
+a contact address); I did not put a personal email in a public file.
+
+---
+
+## 2026-09-30 — M1 complete: closing measurements
+
+Coverage after M1 (`go test -count=1 -cover`, measurement not target), M0 → M1:
+clipboard 47.5 → 47.5; config 93.2 → 93.2; crypto 83.3 → 87.2; discovery
+83.5 → 89.1; protocol 85.0 → 84.4 (slight dip: new defensive error branches
+reachable only via the fuzz/hostile paths); secret new 84.8; sync 83.3–88.1
+(varies run to run, so its tests are timing-sensitive); transport 73.1 → 85.2;
+cmd/clipshare 0 → 8.3 (the daemon process test in test/e2e exercises main but
+is not counted toward that package). `go build`, `go vet`, gofmt, and
+`go test -race ./...` all clean. Nothing has been verified across two real machines.
+
+---
+
+## Deferred findings
+
+- **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a
+  captured frame allows offline password guessing at GPU speed. No AAD.
+  No replay protection (a captured frame can be replayed forever). Discovery
+  is unauthenticated and the peer map is unbounded. Unbounded goroutines per
+  inbound connection. All tracked in M1.
+- `pkg/config` is unused by `cmd/clipshare` (see inventory).
+- `pkg/sync` coverage varies between runs (88.1% vs 83.3%), implying
+  timing-dependent tests that could flake in CI. Not investigated yet.
+- `pkg/sync.StartWatcher` swallows all clipboard read errors silently, which
+  makes a broken xclip invisible to the user.
+- `sendBeacon` re-resolves the broadcast address every 3s and ignores errors;
+  a broken `-bcast` value fails silently.
+- README references a nonexistent LICENSE file.
+- `transport.Server` handler does not receive the remote address, so "Received/rejected" logs cannot name the peer.

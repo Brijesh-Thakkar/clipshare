@@ -16,6 +16,7 @@ import (
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/secret"
 	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/transport"
 )
@@ -42,7 +43,13 @@ func main() {
 	password := flag.String(
 		"password",
 		"",
-		"pre-shared password for encrypting clipboard data over the network",
+		"DEPRECATED, insecure (visible in ps and shell history): use -password-file",
+	)
+
+	passwordFile := flag.String(
+		"password-file",
+		"",
+		"file containing the pre-shared password (must be mode 0600 and owned by you); \"-\" reads stdin",
 	)
 
 	pollInterval := flag.Duration(
@@ -57,8 +64,16 @@ func main() {
 		log.Fatal("-listen flag is required")
 	}
 
-	if *password == "" {
-		log.Fatal("-password flag is required for secure sync")
+	pw, err := resolvePassword(*password, *passwordFile, secret.NewLoader(), os.Stderr)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Derive keys ONCE. Argon2id is deliberately expensive (tens of ms,
+	// 64 MiB) and must never run per message.
+	cph, err := clipcrypto.NewCipher(pw)
+	if err != nil {
+		log.Fatalf("failed to derive encryption key: %v", err)
 	}
 
 	if *pollInterval <= 0 {
@@ -91,6 +106,9 @@ func main() {
 
 	nodeID := hex.EncodeToString(nodeIDBytes)
 
+	var senderID clipcrypto.SenderID
+	copy(senderID[:], nodeIDBytes)
+
 	log.Printf("clipshare node ID: %s", nodeID)
 
 	// Initialize the native OS clipboard implementation.
@@ -108,6 +126,10 @@ func main() {
 	// know where to send clipboard data.
 	server := transport.NewServer(*listenAddr)
 
+	limits := transport.DefaultLimits()
+	limits.OnReject = newRejectLogger(5 * time.Second)
+	server.SetLimits(limits)
+
 	if err := server.Listen(); err != nil {
 		log.Fatalf("failed to start TCP server: %v", err)
 	}
@@ -124,6 +146,9 @@ func main() {
 		*bcastListen,
 		*bcastAddr,
 	)
+
+	// Only holders of the password can announce themselves as peers.
+	registry.SetAuthenticator(cph.BeaconAuth())
 
 	if err := registry.Start(ctx); err != nil {
 		log.Fatalf("failed to start peer discovery: %v", err)
@@ -152,16 +177,13 @@ func main() {
 
 			// Decrypt and authenticate the received payload before
 			// passing it to the clipboard synchronization engine.
-			decryptedData, err := clipcrypto.Decrypt(
-				item.Data,
-				*password,
-			)
+			decryptedData, _, err := cph.Decrypt(item.Data, string(item.Format))
 			if err != nil {
-				// Authentication failure means the sender does not
-				// have the correct pre-shared password, or the payload
-				// was modified/corrupted.
+				// The error is one of the crypto package's sentinel
+				// errors (bad password/corrupt, unsupported version,
+				// replay, stale timestamp); none contains payload bytes.
 				log.Printf(
-					"rejected unauthenticated payload: %v",
+					"rejected incoming clipboard message: %v",
 					err,
 				)
 				return
@@ -197,10 +219,7 @@ func main() {
 			// Encrypt the clipboard payload exactly once before the
 			// fan-out begins. Every peer receives the same authenticated
 			// ciphertext.
-			encryptedData, err := clipcrypto.Encrypt(
-				item.Data,
-				*password,
-			)
+			encryptedData, err := cph.Encrypt(item.Data, senderID, string(item.Format))
 			if err != nil {
 				log.Printf(
 					"failed to encrypt clipboard item: %v",

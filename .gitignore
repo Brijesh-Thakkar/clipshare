@@ -1,1 +1,7 @@
-go.mod
+# build output
+/clipshare
+/bin/
+
+# coverage / fuzz scratch
+*.out
+coverage.txt

@@ -32,6 +32,16 @@ var (
 // The length field represents the size of everything after the
 // length field: format byte + clipboard data.
 func ReadFrame(r io.Reader) (clipboard.Item, error) {
+	return ReadFrameLimit(r, MaxPayloadSize)
+}
+
+// ReadFrameLimit is ReadFrame with a caller-chosen payload limit
+// (which may not exceed MaxPayloadSize).
+func ReadFrameLimit(r io.Reader, limit uint32) (clipboard.Item, error) {
+	if limit > MaxPayloadSize {
+		limit = MaxPayloadSize
+	}
+
 	// The first four bytes contain the payload length.
 	var lengthBuffer [4]byte
 
@@ -47,7 +57,7 @@ func ReadFrame(r io.Reader) (clipboard.Item, error) {
 	}
 
 	// Enforce the maximum frame size before allocating memory.
-	if payloadLength > MaxPayloadSize {
+	if payloadLength > limit {
 		return clipboard.Item{}, ErrPayloadTooLarge
 	}
 
@@ -72,12 +82,18 @@ func ReadFrame(r io.Reader) (clipboard.Item, error) {
 	}
 
 	// One byte of the payload was already consumed by the format field.
-	dataLength := int(payloadLength) - 1
+	dataLength := int64(payloadLength) - 1
 
-	data := make([]byte, dataLength)
-
-	if _, err := io.ReadFull(r, data); err != nil {
+	// Do NOT make([]byte, dataLength) here: the length is attacker-supplied,
+	// and although it is bounded, pre-allocating it would let every idle
+	// connection pin up to the limit in RAM. Reading through a LimitReader
+	// grows the buffer only as bytes actually arrive.
+	data, err := io.ReadAll(io.LimitReader(r, dataLength))
+	if err != nil {
 		return clipboard.Item{}, fmt.Errorf("read frame payload: %w", err)
+	}
+	if int64(len(data)) != dataLength {
+		return clipboard.Item{}, fmt.Errorf("read frame payload: %w", io.ErrUnexpectedEOF)
 	}
 
 	return clipboard.Item{

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
@@ -21,6 +22,11 @@ const (
 type Server struct {
 	addr     string
 	listener net.Listener
+	limits   Limits
+
+	connsMu sync.Mutex
+	conns   map[net.Conn]struct{}
+	closed  bool
 }
 
 // NewServer initializes a new TCP server.
@@ -28,8 +34,15 @@ type Server struct {
 // The listener is not created until Listen is called.
 func NewServer(addr string) *Server {
 	return &Server{
-		addr: addr,
+		addr:   addr,
+		limits: DefaultLimits(),
+		conns:  make(map[net.Conn]struct{}),
 	}
+}
+
+// SetLimits replaces the connection limits. Call before Serve.
+func (s *Server) SetLimits(l Limits) {
+	s.limits = l
 }
 
 // Listen creates the underlying TCP listener synchronously.
@@ -63,7 +76,10 @@ func (s *Server) Serve(
 		return errors.New("handler must not be nil")
 	}
 
-	// Closing the listener unblocks Accept when the context is cancelled.
+	guard := newConnGuard(s.limits, time.Now)
+
+	// Closing the listener unblocks Accept when the context is cancelled;
+	// closing tracked connections unblocks handlers stuck in Read.
 	shutdownDone := make(chan struct{})
 
 	go func() {
@@ -71,10 +87,17 @@ func (s *Server) Serve(
 
 		<-ctx.Done()
 		_ = s.listener.Close()
+		s.closeAllConns()
 	}()
 
+	var wg sync.WaitGroup
+
+	// No goroutine may outlive Serve: stop accepting, force open
+	// connections closed, then wait for every handler to return.
 	defer func() {
 		_ = s.listener.Close()
+		s.closeAllConns()
+		wg.Wait()
 		<-shutdownDone
 	}()
 
@@ -88,7 +111,28 @@ func (s *Server) Serve(
 			return fmt.Errorf("accept connection: %w", err)
 		}
 
-		go s.handleConnection(ctx, conn, handler)
+		release, reason := guard.admit(remoteIP(conn.RemoteAddr()))
+		if release == nil {
+			if s.limits.OnReject != nil {
+				s.limits.OnReject(conn.RemoteAddr(), reason)
+			}
+			_ = conn.Close()
+			continue
+		}
+
+		if !s.track(conn) {
+			release()
+			_ = conn.Close()
+			continue
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer release()
+			defer s.untrack(conn)
+			s.handleConnection(ctx, conn, handler)
+		}()
 	}
 }
 
@@ -116,11 +160,11 @@ func (s *Server) handleConnection(
 	defer conn.Close()
 
 	// Give the connection a bounded amount of time to deliver the frame.
-	if err := conn.SetReadDeadline(time.Now().Add(DefaultTimeout)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(s.limits.ReadTimeout)); err != nil {
 		return
 	}
 
-	item, err := protocol.ReadFrame(conn)
+	item, err := protocol.ReadFrameLimit(conn, s.limits.MaxPayload)
 	if err != nil {
 		return
 	}
@@ -131,6 +175,42 @@ func (s *Server) handleConnection(
 	}
 
 	handler(item)
+}
+
+func (s *Server) track(c net.Conn) bool {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.conns[c] = struct{}{}
+	return true
+}
+
+func (s *Server) untrack(c net.Conn) {
+	s.connsMu.Lock()
+	delete(s.conns, c)
+	s.connsMu.Unlock()
+}
+
+func (s *Server) closeAllConns() {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	s.closed = true
+	for c := range s.conns {
+		_ = c.Close()
+	}
+}
+
+func remoteIP(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(a.String())
+	if err != nil {
+		return a.String()
+	}
+	return host
 }
 
 // Addr returns the actual listening network address.

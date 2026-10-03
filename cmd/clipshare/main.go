@@ -159,7 +159,9 @@ func main() {
 			return addrs
 		},
 		newSender(
-			func(item clipboard.Item) (protocol.Message, error) { return wire.SealItem(cph, senderID, item) },
+			func(item clipboard.Item) (protocol.Message, error) {
+				return wire.SealItem(cph, senderID, item, wire.CopyNow())
+			},
 			transport.Send,
 		),
 		syncengine.DefaultHoldTTL,
@@ -202,7 +204,7 @@ func main() {
 			}
 
 			// Authenticate header and body together before anything is applied.
-			item, _, err := wire.OpenItem(cph, msg)
+			item, _, _, err := wire.OpenItem(cph, msg)
 			if err != nil {
 				// The error is one of the crypto/wire sentinel errors (bad
 				// password/corrupt, replay, stale timestamp, unsupported format);

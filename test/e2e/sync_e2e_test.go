@@ -191,7 +191,7 @@ func (n *testNode) start(t *testing.T) {
 		defer n.wg.Done()
 
 		_ = n.server.Serve(n.ctx, func(_ net.Addr, msg protocol.Message) {
-			item, _, err := wire.OpenItem(n.cipher, msg)
+			item, _, _, err := wire.OpenItem(n.cipher, msg)
 			if err != nil {
 				return
 			}
@@ -205,7 +205,7 @@ func (n *testNode) start(t *testing.T) {
 		defer n.wg.Done()
 
 		_ = n.engine.StartWatcher(n.ctx, func(item clipboard.Item) {
-			msg, err := wire.SealItem(n.cipher, clipcrypto.SenderID{}, item)
+			msg, err := wire.SealItem(n.cipher, clipcrypto.SenderID{}, item, wire.CopyNow())
 			if err != nil {
 				return
 			}

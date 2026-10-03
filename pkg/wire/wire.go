@@ -6,8 +6,10 @@
 package wire
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
@@ -44,15 +46,66 @@ func Format(id protocol.FormatID) (clipboard.Format, error) {
 	return "", fmt.Errorf("%w: id %d", ErrUnsupportedFormat, uint16(id))
 }
 
-// SealItem builds the TypeClip message for item: the header is derived first, with
-// the body length stated up front, and then bound into the sealed body.
-func SealItem(c *crypto.Cipher, sender crypto.SenderID, item clipboard.Item) (protocol.Message, error) {
+// CopyMeta says when and in what order a clipboard item was copied on the node that copied it. It
+// travels INSIDE the sealed body, never in the plaintext header: it is not needed before decryption, and
+// a plaintext copy time would leak to a passive observer when the user actually copies things, on top of
+// the message type and format the header already shows.
+//
+// It exists for conflict resolution (simultaneous copies on two machines). The time is the node's wall
+// clock, so resolution is only as good as clock agreement (the protocol already requires clocks within
+// 60 s for replay protection); ties are broken by sender label, then by Seq, so every node picks the same
+// winner for the same pair.
+type CopyMeta struct {
+	// CopiedAt is when the user copied the item (millisecond resolution on the wire).
+	CopiedAt time.Time
+	// Seq is a per-node counter of local copies, a final tie-breaker and a debugging aid. It restarts
+	// from zero when the node restarts.
+	Seq uint64
+}
+
+// CopyNow is a CopyMeta for a copy made right now. Tests and tools use it; the daemon passes the
+// engine's metadata, so a held item keeps the time it was really copied.
+func CopyNow() CopyMeta { return CopyMeta{CopiedAt: time.Now()} }
+
+const (
+	metaVersion = 1
+	metaLen     = 1 + 8 + 8 // version, copy time (unix ms), sequence
+
+	// MaxFutureSkew is how far ahead of the receiver's clock a copy time may be. Without a bound a
+	// password holder could stamp an item with a copy time far in the future and win every conflict
+	// forever, silently discarding all later genuine copies.
+	MaxFutureSkew = 60 * time.Second
+)
+
+var (
+	// ErrBadCopyMeta: the copy-metadata prefix is missing, truncated or of an unknown version.
+	ErrBadCopyMeta = errors.New("malformed copy metadata")
+
+	// ErrCopyTimeInFuture: the claimed copy time is further ahead than clock skew can explain.
+	ErrCopyTimeInFuture = errors.New("copy time is in the future")
+)
+
+func (m CopyMeta) marshal() []byte {
+	b := make([]byte, 0, metaLen)
+	b = append(b, metaVersion)
+	b = binary.BigEndian.AppendUint64(b, uint64(m.CopiedAt.UnixMilli()))
+	return binary.BigEndian.AppendUint64(b, m.Seq)
+}
+
+// SealItem builds the TypeClip message for item: the sealed plaintext is the copy metadata followed by
+// the content. The header is derived first, with the body length stated up front, and then bound into
+// the sealed body. Images are validated before they are sent.
+func SealItem(c *crypto.Cipher, sender crypto.SenderID, item clipboard.Item, meta CopyMeta) (protocol.Message, error) {
 	id, err := FormatID(item.Format)
 	if err != nil {
 		return protocol.Message{}, err
 	}
 
-	bodyLen := uint64(crypto.SealOverhead) + uint64(len(item.Data))
+	if err := clipboard.Validate(item); err != nil {
+		return protocol.Message{}, err
+	}
+
+	bodyLen := uint64(crypto.SealOverhead) + metaLen + uint64(len(item.Data))
 	if bodyLen > protocol.MaxPayloadSize {
 		return protocol.Message{}, protocol.ErrPayloadTooLarge
 	}
@@ -64,7 +117,11 @@ func SealItem(c *crypto.Cipher, sender crypto.SenderID, item clipboard.Item) (pr
 		Length:  uint32(bodyLen),
 	}
 
-	body, err := c.Seal(item.Data, sender, h.Bytes())
+	plaintext := make([]byte, 0, metaLen+len(item.Data))
+	plaintext = append(plaintext, meta.marshal()...)
+	plaintext = append(plaintext, item.Data...)
+
+	body, err := c.Seal(plaintext, sender, h.Bytes())
 	if err != nil {
 		return protocol.Message{}, err
 	}
@@ -72,22 +129,50 @@ func SealItem(c *crypto.Cipher, sender crypto.SenderID, item clipboard.Item) (pr
 	return protocol.Message{Header: h, Body: body}, nil
 }
 
-// OpenItem authenticates a TypeClip message (header and body together) and
-// returns the clipboard item and the sender label. Replay protection applies.
-func OpenItem(c *crypto.Cipher, m protocol.Message) (clipboard.Item, crypto.SenderID, error) {
+// OpenItem authenticates a TypeClip message (header and body together) and returns the clipboard item,
+// the sender label and the copy metadata. Replay protection applies. The content is validated for its
+// declared format (an image from a peer is decoded by whatever application the user pastes into), and a
+// copy time further in the future than clock skew allows is refused.
+func OpenItem(c *crypto.Cipher, m protocol.Message) (clipboard.Item, crypto.SenderID, CopyMeta, error) {
+	return OpenItemAt(c, m, time.Now())
+}
+
+// OpenItemAt is OpenItem with an explicit "now" (tests).
+func OpenItemAt(c *crypto.Cipher, m protocol.Message, now time.Time) (clipboard.Item, crypto.SenderID, CopyMeta, error) {
+	var none CopyMeta
+
 	if m.Header.Type != protocol.TypeClip {
-		return clipboard.Item{}, crypto.SenderID{}, fmt.Errorf("%w: %s", ErrUnexpectedType, m.Header.Type)
+		return clipboard.Item{}, crypto.SenderID{}, none, fmt.Errorf("%w: %s", ErrUnexpectedType, m.Header.Type)
 	}
 
 	format, err := Format(m.Header.Format)
 	if err != nil {
-		return clipboard.Item{}, crypto.SenderID{}, err
+		return clipboard.Item{}, crypto.SenderID{}, none, err
 	}
 
-	data, sender, err := c.Open(m.Body, m.Header.Bytes())
+	plaintext, sender, err := c.Open(m.Body, m.Header.Bytes())
 	if err != nil {
-		return clipboard.Item{}, crypto.SenderID{}, err
+		return clipboard.Item{}, crypto.SenderID{}, none, err
 	}
 
-	return clipboard.Item{Data: data, Format: format}, sender, nil
+	if len(plaintext) < metaLen || plaintext[0] != metaVersion {
+		return clipboard.Item{}, crypto.SenderID{}, none, ErrBadCopyMeta
+	}
+
+	meta := CopyMeta{
+		CopiedAt: time.UnixMilli(int64(binary.BigEndian.Uint64(plaintext[1:9]))),
+		Seq:      binary.BigEndian.Uint64(plaintext[9:17]),
+	}
+
+	if meta.CopiedAt.After(now.Add(MaxFutureSkew)) {
+		return clipboard.Item{}, crypto.SenderID{}, none, fmt.Errorf("%w: %s ahead", ErrCopyTimeInFuture, meta.CopiedAt.Sub(now).Round(time.Second))
+	}
+
+	item := clipboard.Item{Data: plaintext[metaLen:], Format: format}
+
+	if err := clipboard.Validate(item); err != nil {
+		return clipboard.Item{}, crypto.SenderID{}, none, err
+	}
+
+	return item, sender, meta, nil
 }

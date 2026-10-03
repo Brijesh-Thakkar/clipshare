@@ -128,7 +128,7 @@ func startReceiver(t *testing.T, daemonUDP int, cipher *clipcrypto.Cipher) *rece
 			if err != nil {
 				continue
 			}
-			item, _, err := wire.OpenItem(cipher, msg)
+			item, _, _, err := wire.OpenItem(cipher, msg)
 			if err != nil {
 				continue
 			}

@@ -214,7 +214,7 @@ func TestMaxConfiguredPayloadFitsTheWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	content := make([]byte, config.MaxPayloadSize)
-	msg, err := wire.SealItem(c, clipcrypto.SenderID{}, clipboard.Item{Data: content, Format: clipboard.FormatText})
+	msg, err := wire.SealItem(c, clipcrypto.SenderID{}, clipboard.Item{Data: content, Format: clipboard.FormatText}, wire.CopyNow())
 	if err != nil {
 		t.Fatalf("max-size item cannot be sealed: %v", err)
 	}

@@ -224,11 +224,11 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	}
 
 	// Well-formed messages that must fail in the crypto layer.
-	wrong, err := wire.SealItem(bad, sender, clipboard.Item{Data: []byte(secretPayload + "-wrong"), Format: clipboard.FormatText}) // WRONG password
+	wrong, err := wire.SealItem(bad, sender, clipboard.Item{Data: []byte(secretPayload + "-wrong"), Format: clipboard.FormatText}, wire.CopyNow()) // WRONG password
 	if err != nil {
 		t.Fatal(err)
 	}
-	genuine, err := wire.SealItem(good, sender, clipboard.Item{Data: []byte(secretPayload + "-relabel"), Format: clipboard.FormatText})
+	genuine, err := wire.SealItem(good, sender, clipboard.Item{Data: []byte(secretPayload + "-relabel"), Format: clipboard.FormatText}, wire.CopyNow())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	}
 
 	// Authentic message with an empty plaintext: authenticates, then the clipboard refuses it.
-	empty, err := wire.SealItem(good, sender, clipboard.Item{Data: nil, Format: clipboard.FormatText})
+	empty, err := wire.SealItem(good, sender, clipboard.Item{Data: nil, Format: clipboard.FormatText}, wire.CopyNow())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +355,7 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	assertAlive("hostile UDP input")
 
 	// --- the daemon still serves a legitimate peer ---------------------------
-	legit, err := wire.SealItem(good, sender, clipboard.Item{Data: []byte(secretPayload), Format: clipboard.FormatText})
+	legit, err := wire.SealItem(good, sender, clipboard.Item{Data: []byte(secretPayload), Format: clipboard.FormatText}, wire.CopyNow())
 	if err != nil {
 		t.Fatal(err)
 	}

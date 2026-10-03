@@ -18,8 +18,21 @@ var (
 type Format string
 
 const (
+	// FormatText is plain UTF-8 text.
 	FormatText Format = "text/plain;charset=utf-8"
+
+	// FormatPNG is a PNG image.
+	FormatPNG Format = "image/png"
+
+	// FormatHTML is HTML / rich text. Reserved: defined so the name and the wire id are
+	// never reused for something else, but no backend or peer implements it yet.
+	FormatHTML Format = "text/html"
 )
+
+// Supported reports whether this build can read, write and transfer f.
+func (f Format) Supported() bool {
+	return f == FormatText || f == FormatPNG
+}
 
 // Item represents a raw clipboard payload with associated metadata.
 type Item struct {

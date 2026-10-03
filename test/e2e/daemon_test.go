@@ -3,6 +3,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -576,6 +577,12 @@ func startLoopbackNode(t *testing.T, bin, dir, name string, tcp, udp, peerUDP in
 
 func startLoopbackNodeEnv(t *testing.T, bin, dir, name string, tcp, udp, peerUDP int, extraEnv ...string) *loopbackNode {
 	t.Helper()
+	return startLoopbackNodeLevel(t, bin, dir, name, "debug", tcp, udp, peerUDP, extraEnv...)
+}
+
+// startLoopbackNodeLevel is startLoopbackNode with an explicit -log-level.
+func startLoopbackNodeLevel(t *testing.T, bin, dir, name, level string, tcp, udp, peerUDP int, extraEnv ...string) *loopbackNode {
+	t.Helper()
 
 	binDir := filepath.Join(dir, name+"-bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -595,7 +602,7 @@ func startLoopbackNodeEnv(t *testing.T, bin, dir, name string, tcp, udp, peerUDP
 		"-listen", fmt.Sprintf("127.0.0.1:%d", tcp),
 		"-bcast-listen", fmt.Sprintf("127.0.0.1:%d", udp),
 		"-bcast", fmt.Sprintf("127.0.0.1:%d", peerUDP),
-		"-password-file", pw, "-interval", "50ms", "-log-level", "debug",
+		"-password-file", pw, "-interval", "50ms", "-log-level", level,
 	)
 	n.cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "DISPLAY=:fake", "FAKE_CLIP_FILE="+n.clipFile)
 	n.cmd.Env = append(n.cmd.Env, extraEnv...)
@@ -777,5 +784,49 @@ func TestFailedStartupNeverSendsReady(t *testing.T) {
 
 	if sd.has("READY=1") {
 		t.Fatalf("a daemon that failed to start sent READY=1: %q", sd.all())
+	}
+}
+
+// A peer that predates protocol v3 can never sync with this build. The operator must be
+// told, with an actionable message, at the default (info) log level, not only at debug.
+// The beacon is authentic (it needs the password to produce), so the message is trustworthy.
+func TestPreV3PeerAnnouncementIsReportedAtInfoLevel(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+
+	tcp, udp := freeTCPPort(t), freeUDPPort(t)
+	// Run at the DEFAULT level: the report must reach an operator who never turned debug on.
+	n := startLoopbackNodeLevel(t, bin, dir, "a", "info", tcp, udp, freeUDPPort(t))
+
+	good, err := clipcrypto.NewCipher(daemonPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := good.BeaconAuth()
+
+	// Exactly what a v2 daemon broadcast: no "proto" field, signed over the v2 input.
+	ts := time.Now().Unix()
+	input := fmt.Sprintf("clipshare-beacon-v2|%d:%s|%d:%s|%d", len("old-peer"), "old-peer", len("127.0.0.1:7000"), "127.0.0.1:7000", ts)
+	mac := hex.EncodeToString(auth.Sign([]byte(input)))
+	beacon := fmt.Sprintf(`{"id":"old-peer","addr":"127.0.0.1:7000","ts":%d,"mac":"%s"}`, ts, mac)
+
+	u, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", udp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	_, _ = u.Write([]byte(beacon))
+
+	eventually(t, "the daemon to report the old peer", 10*time.Second, func() bool {
+		return strings.Contains(n.logs.String(), "cannot sync with this node")
+	})
+	out := n.logs.String()
+	for _, want := range []string{"OLDER", "upgrade", "127.0.0.1"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("report lacks %q:\n%s", want, out)
+		}
 	}
 }

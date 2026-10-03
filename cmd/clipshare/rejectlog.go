@@ -5,6 +5,7 @@ import (
 	"log"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -68,5 +69,33 @@ func newFrameErrorLogger(interval time.Duration) func(net.Addr, error) {
 
 		slog.Warn("dropped a message from an incompatible peer",
 			"remote", remote.String(), "reason", err, "similar_suppressed", suppressed.Swap(0))
+	}
+}
+
+// newIncompatibleBeaconLogger returns the discovery callback for an AUTHENTICATED
+// beacon from a peer on another protocol version (so it required the password to
+// produce, unlike the unauthenticated frame errors above). It logs at WARN, at most
+// once per interval per host, saying exactly what to do.
+func newIncompatibleBeaconLogger(interval time.Duration) func(host, reason string) {
+	var (
+		mu   sync.Mutex
+		last = map[string]time.Time{}
+	)
+
+	return func(host, reason string) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		now := time.Now()
+		if t, ok := last[host]; ok && now.Sub(t) < interval {
+			return
+		}
+		if len(last) >= 64 { // bounded: forget everything rather than grow
+			last = map[string]time.Time{}
+		}
+		last[host] = now
+
+		slog.Warn("a peer on this network cannot sync with this node",
+			"peer", host, "reason", reason, "action", "upgrade all ClipShare peers to the same version")
 	}
 }

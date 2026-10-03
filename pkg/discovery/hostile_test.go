@@ -11,6 +11,7 @@ import (
 	"time"
 
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 )
 
 var cheapParams = clipcrypto.Params{Time: 1, MemoryKiB: 64, Threads: 1}
@@ -25,7 +26,7 @@ func authFor(t *testing.T, password string) *clipcrypto.BeaconAuth {
 }
 
 func signed(a Authenticator, id, addr string, ts time.Time) Beacon {
-	b := Beacon{ID: id, Addr: addr, TS: ts.Unix()}
+	b := Beacon{ID: id, Addr: addr, TS: ts.Unix(), Proto: int(protocol.Version)}
 	b.MAC = hex.EncodeToString(a.Sign(b.signingInput()))
 	return b
 }

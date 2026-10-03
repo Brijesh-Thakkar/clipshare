@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 )
 
 const (
@@ -24,8 +26,11 @@ const (
 type Beacon struct {
 	ID   string `json:"id"`
 	Addr string `json:"addr"`
-	TS   int64  `json:"ts,omitempty"`  // unix seconds
-	MAC  string `json:"mac,omitempty"` // hex HMAC over signingInput
+	// Proto is the wire protocol version the sender speaks. It is covered by the MAC,
+	// so a peer cannot be made to look compatible (or incompatible) by a third party.
+	Proto int    `json:"proto,omitempty"`
+	TS    int64  `json:"ts,omitempty"`  // unix seconds
+	MAC   string `json:"mac,omitempty"` // hex HMAC over signingInput
 }
 
 const (
@@ -54,6 +59,14 @@ var errBadBeacon = errors.New("malformed beacon")
 // signingInput is the exact byte string that is MACed. Fields are
 // length-prefixed so no two different beacons share an encoding.
 func (b Beacon) signingInput() []byte {
+	return []byte(fmt.Sprintf("clipshare-beacon-v3|%d:%s|%d:%s|%d|%d",
+		len(b.ID), b.ID, len(b.Addr), b.Addr, b.TS, b.Proto))
+}
+
+// legacySigningInput is what a pre-v3 peer signed. It is used ONLY to recognise, with
+// authentication, that a peer from before the protocol bump is on the network, so the
+// operator can be told to upgrade it. A beacon that verifies this way is never registered.
+func (b Beacon) legacySigningInput() []byte {
 	return []byte(fmt.Sprintf("clipshare-beacon-v2|%d:%s|%d:%s|%d",
 		len(b.ID), b.ID, len(b.Addr), b.Addr, b.TS))
 }
@@ -105,6 +118,10 @@ type Registry struct {
 	// appears that was not in the registry, including a restarted peer.
 	onNewPeer func(Peer)
 
+	// onIncompatible, if set, is called (never with mu held) for an authenticated
+	// beacon from a peer speaking another protocol version. The beacon is not registered.
+	onIncompatible func(host, reason string)
+
 	mu    sync.RWMutex
 	conn  *net.UDPConn
 	peers map[string]Peer
@@ -134,6 +151,14 @@ func NewRegistry(
 // than doing network I/O. Call before Start.
 func (r *Registry) SetOnNewPeer(f func(Peer)) {
 	r.onNewPeer = f
+}
+
+// SetOnIncompatible registers a callback for authenticated beacons from peers on
+// another protocol version. It runs on the discovery goroutine, so it must return
+// quickly and must rate-limit its own logging (a peer beacons every few seconds).
+// Call before Start.
+func (r *Registry) SetOnIncompatible(f func(host, reason string)) {
+	r.onIncompatible = f
 }
 
 // SetAuthenticator makes the registry sign outgoing beacons and drop
@@ -240,6 +265,8 @@ func (r *Registry) sendBeacon(ctx context.Context) {
 		Addr: r.tcpAddr,
 	}
 
+	beacon.Proto = int(protocol.Version)
+
 	if r.auth != nil {
 		beacon.TS = r.now().Unix()
 		beacon.MAC = hex.EncodeToString(r.auth.Sign(beacon.signingInput()))
@@ -315,8 +342,16 @@ func (r *Registry) registerBeaconFrom(beacon Beacon, src *net.UDPAddr) {
 		return
 	}
 
-	if r.auth != nil && !r.verify(beacon) {
-		return
+	if r.auth != nil {
+		switch v, why := r.check(beacon); v {
+		case verdictReject:
+			return
+		case verdictIncompatible:
+			if r.onIncompatible != nil {
+				r.onIncompatible(src.IP.String(), why)
+			}
+			return
+		}
 	}
 
 	_, portStr, err := net.SplitHostPort(beacon.Addr)
@@ -334,21 +369,52 @@ func (r *Registry) registerBeaconFrom(beacon Beacon, src *net.UDPAddr) {
 	r.registerBeacon(beacon)
 }
 
-// verify checks the MAC and freshness of an incoming beacon.
+type verdict int
+
+const (
+	verdictReject       verdict = iota // forged, stale, malformed: ignore silently
+	verdictAccept                      // authentic and speaks our protocol version
+	verdictIncompatible                // authentic, but speaks another protocol version
+)
+
+// check authenticates an incoming beacon and says whether it may be registered.
 //
 // Residual risk: a beacon replayed within beaconSkew from another host is
 // accepted, but it can only make us send (encrypted) data to that host's
 // IP for one beacon interval; it cannot inject clipboard content.
-func (r *Registry) verify(b Beacon) bool {
+//
+// An AUTHENTIC beacon from a different protocol version is not registered
+// (sending to it could only fail), but it is reported through onIncompatible so
+// the operator learns that a peer needs upgrading. The report is trustworthy
+// because it required the password to produce.
+func (r *Registry) check(b Beacon) (verdict, string) {
 	mac, err := hex.DecodeString(b.MAC)
 	if err != nil || len(mac) == 0 {
-		return false
+		return verdictReject, ""
 	}
-	if !r.auth.Verify(b.signingInput(), mac) {
-		return false
-	}
+
 	age := r.now().Sub(time.Unix(b.TS, 0))
-	return age <= beaconSkew && age >= -beaconSkew
+	fresh := age <= beaconSkew && age >= -beaconSkew
+
+	if r.auth.Verify(b.signingInput(), mac) {
+		if !fresh {
+			return verdictReject, ""
+		}
+		switch {
+		case b.Proto == int(protocol.Version):
+			return verdictAccept, ""
+		case b.Proto > int(protocol.Version):
+			return verdictIncompatible, fmt.Sprintf("peer speaks a NEWER protocol (version %d, this build speaks %d)", b.Proto, protocol.Version)
+		default:
+			return verdictIncompatible, fmt.Sprintf("peer speaks an OLDER protocol (version %d, this build speaks %d)", b.Proto, protocol.Version)
+		}
+	}
+
+	if fresh && r.auth.Verify(b.legacySigningInput(), mac) {
+		return verdictIncompatible, fmt.Sprintf("peer speaks an OLDER protocol (before version 3; this build speaks %d)", protocol.Version)
+	}
+
+	return verdictReject, ""
 }
 
 func (r *Registry) registerBeacon(beacon Beacon) {

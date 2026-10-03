@@ -20,7 +20,7 @@ import (
 // privateDisplay starts a throwaway Xvfb X server and returns its display name, or skips the
 // test. Tests must NEVER use the ambient $DISPLAY: on a developer's desktop that is the real
 // clipboard, and this test used to overwrite it on every `go test` run.
-func privateDisplay(t *testing.T) string {
+func privateDisplay(t testing.TB) string {
 	t.Helper()
 
 	if _, err := exec.LookPath("xclip"); err != nil {

@@ -36,6 +36,10 @@ jobs:
         run: go build -v ./...
 
       - name: Run Unit & E2E Integration Tests
+        env:
+          # The X11 backend tests start their own private Xvfb; if xclip/Xvfb are missing here the
+          # job is misconfigured, so fail instead of skipping.
+          CLIPSHARE_REQUIRE_X11: "1"
         run: xvfb-run -a go test -v -race ./...
 
   cross-compile:

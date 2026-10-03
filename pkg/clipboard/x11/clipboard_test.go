@@ -1,16 +1,18 @@
 package x11
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,39 +22,91 @@ import (
 // privateDisplay starts a throwaway Xvfb X server and returns its display name, or skips the
 // test. Tests must NEVER use the ambient $DISPLAY: on a developer's desktop that is the real
 // clipboard, and this test used to overwrite it on every `go test` run.
+// xvfbs maps a private display name to its server process so a test can stop it.
+var xvfbs sync.Map
+
+func killDisplay(t testing.TB, display string) {
+	t.Helper()
+	v, ok := xvfbs.Load(display)
+	if !ok {
+		t.Fatalf("no private server for %s", display)
+	}
+	_ = v.(*exec.Cmd).Process.Kill()
+}
+
 func privateDisplay(t testing.TB) string {
 	t.Helper()
 
+	// Missing tools are a legitimate reason to skip. Anything else going wrong once the tools
+	// ARE present must FAIL: a silently skipped clipboard test is worse than no test.
+	// CLIPSHARE_REQUIRE_X11 is set in CI: there, missing tools mean the job is misconfigured and
+	// the tests must FAIL rather than be skipped into a green build.
+	missing := func(msg string) {
+		if os.Getenv("CLIPSHARE_REQUIRE_X11") != "" {
+			t.Fatalf("%s (CLIPSHARE_REQUIRE_X11 is set, so this is a failure, not a skip)", msg)
+		}
+		t.Skip(msg)
+	}
 	if _, err := exec.LookPath("xclip"); err != nil {
-		t.Skip("xclip is not installed")
+		missing("xclip is not installed")
 	}
 	if _, err := exec.LookPath("Xvfb"); err != nil {
-		t.Skip("Xvfb is not installed; refusing to run clipboard tests against the real $DISPLAY")
+		missing("Xvfb is not installed; refusing to run clipboard tests against the real $DISPLAY")
 	}
 
-	for n := 90; n < 190; n++ {
-		if _, err := os.Stat(fmt.Sprintf("/tmp/.X11-unix/X%d", n)); err == nil {
-			continue // in use
-		}
+	// -displayfd makes Xvfb choose a free display number itself and report it once it is ready:
+	// no scanning for numbers, no collisions with a real desktop, no stale-socket confusion.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
 
-		display := fmt.Sprintf(":%d", n)
-		cmd := exec.Command("Xvfb", display, "-nolisten", "tcp", "-screen", "0", "64x64x8")
-		if err := cmd.Start(); err != nil {
-			t.Skipf("cannot start Xvfb: %v", err)
-		}
-		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	cmd := exec.Command("Xvfb", "-displayfd", "3", "-nolisten", "tcp", "-screen", "0", "64x64x8")
+	cmd.ExtraFiles = []*os.File{w}
+	if err := cmd.Start(); err != nil {
+		w.Close()
+		t.Fatalf("cannot start Xvfb: %v", err)
+	}
+	w.Close() // the child holds its own copy
 
-		for i := 0; i < 100; i++ {
-			if _, err := os.Stat(fmt.Sprintf("/tmp/.X11-unix/X%d", n)); err == nil {
-				return display
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		t.Skip("Xvfb did not come up")
+	type result struct {
+		n   string
+		err error
+	}
+	got := make(chan result, 1)
+	go func() {
+		line, err := bufio.NewReader(r).ReadString('\n')
+		got <- result{strings.TrimSpace(line), err}
+	}()
+
+	var res result
+	select {
+	case res = <-got:
+	case <-time.After(15 * time.Second):
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal("Xvfb did not report a display within 15 s")
+	}
+	if res.err != nil || res.n == "" {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("Xvfb failed to start (displayfd: %q, %v)", res.n, res.err)
 	}
 
-	t.Skip("no free X display number")
-	return ""
+	display := ":" + res.n
+	xvfbs.Store(display, cmd)
+
+	t.Cleanup(func() {
+		// SIGTERM lets Xvfb remove its own socket and lock file; SIGKILL would leave stale ones.
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Wait()
+		xvfbs.Delete(display)
+		_ = os.Remove("/tmp/.X11-unix/X" + res.n)
+		_ = os.Remove("/tmp/.X" + res.n + "-lock")
+	})
+
+	return display
 }
 
 func TestClipboardRoundTrip(t *testing.T) {

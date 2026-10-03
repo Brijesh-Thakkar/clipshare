@@ -6,14 +6,23 @@
 package x11
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 )
+
+// DefaultMaxBytes bounds what one Read will accept from xclip.
+const DefaultMaxBytes int64 = 10 * 1024 * 1024
+
+// maxTargetsBytes bounds the answer to a TARGETS query (a few dozen atom names in practice).
+const maxTargetsBytes = 64 * 1024
 
 // Clipboard implements clipboard.Clipboard using xclip.
 type Clipboard struct {
@@ -22,6 +31,20 @@ type Clipboard struct {
 	// is what the daemon does. Tests set it to a private server so that they can never touch
 	// the developer's real clipboard.
 	Display string
+
+	// MaxBytes caps how much content a Read accepts (0 means DefaultMaxBytes). A larger
+	// clipboard is reported as ErrTooLarge and xclip is stopped, rather than buffered.
+	MaxBytes int64
+}
+
+// Compile-time assertion that Clipboard implements the backend interface.
+var _ clipboard.Clipboard = (*Clipboard)(nil)
+
+func (x *Clipboard) maxBytes() int64 {
+	if x.MaxBytes > 0 {
+		return x.MaxBytes
+	}
+	return DefaultMaxBytes
 }
 
 // command builds an xclip invocation for this clipboard's display.
@@ -42,134 +65,243 @@ func (x *Clipboard) command(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// Compile-time assertion that Clipboard implements the backend interface.
-var _ clipboard.Clipboard = (*Clipboard)(nil)
+// output runs xclip and returns at most limit bytes of stdout. If xclip produces more, it is
+// killed and clipboard.ErrTooLarge is returned, so a huge selection never sits in memory.
+func (x *Clipboard) output(ctx context.Context, limit int64, args ...string) ([]byte, error) {
+	cmd := x.command(ctx, args...)
 
-// Read retrieves the current clipboard contents from the X11 clipboard.
-func (x *Clipboard) Read(
-	ctx context.Context,
-	format clipboard.Format,
-) (clipboard.Item, error) {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, errors.Join(clipboard.ErrUnavailable, err)
+	}
 
-	// Phase 1 supports text clipboard contents only.
-	if format != clipboard.FormatText {
+	// xclip's stderr holds its diagnosis ("target STRING not available" vs "Can't open display").
+	// It never contains clipboard content, only xclip's own messages, so it is safe to keep.
+	var stderr boundedBuffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, errors.Join(clipboard.ErrUnavailable, err)
+	}
+
+	data, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
+
+	tooLarge := int64(len(data)) > limit
+	if tooLarge {
+		_ = cmd.Process.Kill()
+	}
+
+	waitErr := cmd.Wait()
+
+	if tooLarge {
+		return nil, clipboard.ErrTooLarge
+	}
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	if readErr != nil {
+		return nil, errors.Join(clipboard.ErrUnavailable, readErr)
+	}
+
+	if waitErr != nil {
+		return nil, classify(waitErr, stderr.String())
+	}
+
+	return data, nil
+}
+
+// boundedBuffer keeps at most 4 KiB of what is written to it.
+type boundedBuffer struct{ b bytes.Buffer }
+
+func (w *boundedBuffer) Write(p []byte) (int, error) {
+	if room := 4096 - w.b.Len(); room > 0 {
+		if len(p) > room {
+			w.b.Write(p[:room])
+		} else {
+			w.b.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *boundedBuffer) String() string { return strings.TrimSpace(w.b.String()) }
+
+// classify turns a failed xclip into the right clipboard error. xclip exits with status 1 for BOTH
+// "nothing (of that type) is on the clipboard" and "cannot reach the X server"; only its message
+// tells them apart. Treating both as "empty" (as earlier versions did) made a dead display look
+// like an idle user and hid a broken setup indefinitely.
+func classify(waitErr error, stderr string) error {
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
+		switch {
+		case strings.Contains(stderr, "not available"): // "Error: target STRING not available"
+			return clipboard.ErrEmpty
+		case stderr == "": // an older xclip that says nothing
+			return clipboard.ErrEmpty
+		}
+	}
+
+	return errors.Join(clipboard.ErrUnavailable, fmt.Errorf("xclip: %w: %s", waitErr, stderr))
+}
+
+// targets returns the raw target names the current selection owner offers.
+func (x *Clipboard) targets(ctx context.Context) ([]string, error) {
+	out, err := x.output(ctx, maxTargetsBytes, "-selection", "clipboard", "-t", "TARGETS", "-o")
+	if err != nil {
+		return nil, err
+	}
+
+	var names []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			names = append(names, line)
+		}
+	}
+
+	return names, nil
+}
+
+// textTargets are the X targets that carry text, best first. UTF8_STRING must come before
+// STRING (Latin-1) or non-ASCII text would be mangled.
+var textTargets = []string{"UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "STRING", "TEXT"}
+
+const pngTarget = "image/png"
+
+// Formats reports which supported formats the current selection offers, best first (an image
+// before text, since an image on the clipboard is the more specific copy). It asks only for the
+// TARGETS list, never the content.
+func (x *Clipboard) Formats(ctx context.Context) ([]clipboard.Format, error) {
+	names, err := x.targets(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	formats := orderFor(names)
+
+	if len(formats) == 0 {
+		return nil, clipboard.ErrEmpty
+	}
+
+	return formats, nil
+}
+
+// orderFor maps the raw target names a selection owner offers to the supported formats, best first:
+// an image before text, since an image on the clipboard is the more specific copy.
+func orderFor(names []string) []clipboard.Format {
+	have := make(map[string]bool, len(names))
+	for _, n := range names {
+		have[n] = true
+	}
+
+	var formats []clipboard.Format
+
+	if have[pngTarget] {
+		formats = append(formats, clipboard.FormatPNG)
+	}
+
+	for _, t := range textTargets {
+		if have[t] {
+			formats = append(formats, clipboard.FormatText)
+			break
+		}
+	}
+
+	return formats
+}
+
+// Read retrieves the clipboard payload for format. The content is validated before it is
+// returned, so a selection owner that offers "image/png" but supplies something else is not
+// passed on to peers.
+func (x *Clipboard) Read(ctx context.Context, format clipboard.Format) (clipboard.Item, error) {
+	var args []string
+
+	switch format {
+	case clipboard.FormatPNG:
+		args = []string{"-selection", "clipboard", "-t", pngTarget, "-o"}
+
+	case clipboard.FormatText:
+		target := ""
+
+		names, err := x.targets(ctx)
+		if err == nil {
+			for _, t := range textTargets {
+				for _, n := range names {
+					if n == t && target == "" {
+						target = t
+					}
+				}
+			}
+		}
+
+		args = []string{"-selection", "clipboard"}
+		if target != "" {
+			args = append(args, "-t", target)
+		}
+		args = append(args, "-o")
+
+	default:
 		return clipboard.Item{}, clipboard.ErrUnsupported
 	}
 
-	// Run xclip:
-	//
-	// xclip -selection clipboard -o
-	//
-	// -selection clipboard -> use the CLIPBOARD selection
-	// -o                   -> output clipboard contents to stdout
-	cmd := x.command(ctx, "-selection", "clipboard", "-o")
-
-	// Execute xclip and capture its stdout.
-	data, err := cmd.Output()
+	data, err := x.output(ctx, x.maxBytes(), args...)
 	if err != nil {
-		// If the context expired or was cancelled,
-		// return the context error directly.
-		if ctx.Err() != nil {
-			return clipboard.Item{}, ctx.Err()
-		}
-
-		// xclip exits with status 1 when there is no
-		// clipboard selection available.
-		//
-		// Treat this as an empty clipboard rather than
-		// treating it as a system/backend failure.
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			return clipboard.Item{}, clipboard.ErrEmpty
-		}
-
-		// Any other xclip failure means the clipboard
-		// backend is unavailable.
-		return clipboard.Item{}, errors.Join(clipboard.ErrUnavailable, err)
+		return clipboard.Item{}, err
 	}
 
-	// xclip succeeded but returned no data.
 	if len(data) == 0 {
 		return clipboard.Item{}, clipboard.ErrEmpty
 	}
 
-	return clipboard.Item{
-		Data:   data,
-		Format: format,
-	}, nil
-}
+	item := clipboard.Item{Data: data, Format: format}
 
-// Write writes the provided clipboard item to the X11 clipboard.
-func (x *Clipboard) Write(
-	ctx context.Context,
-	item clipboard.Item,
-) error {
-
-	// Phase 1 supports text clipboard contents only.
-	if item.Format != clipboard.FormatText {
-		return clipboard.ErrUnsupported
+	if err := clipboard.Validate(item); err != nil {
+		return clipboard.Item{}, err
 	}
 
-	// An empty payload is not a valid clipboard item
-	// for the current Phase 1 API.
+	return item, nil
+}
+
+// Write places item on the clipboard. The item is validated first: an application the user pastes
+// into will decode it, so an invalid image is refused here rather than handed to them.
+func (x *Clipboard) Write(ctx context.Context, item clipboard.Item) error {
 	if len(item.Data) == 0 {
 		return clipboard.ErrEmpty
 	}
 
-	// Run xclip:
-	//
-	// xclip -selection clipboard -i
-	//
-	// -selection clipboard -> use the CLIPBOARD selection
-	// -i                   -> read clipboard data from stdin
-	cmd := x.command(ctx, "-selection", "clipboard", "-i")
-
-	// Create a pipe connected to xclip's stdin.
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return errors.Join(clipboard.ErrUnavailable, err)
+	if int64(len(item.Data)) > x.maxBytes() {
+		return clipboard.ErrTooLarge
 	}
 
-	// Start xclip before writing to its stdin.
-	if err := cmd.Start(); err != nil {
-		return errors.Join(clipboard.ErrUnavailable, err)
+	var args []string
+
+	switch item.Format {
+	case clipboard.FormatText:
+		args = []string{"-selection", "clipboard", "-i"}
+
+	case clipboard.FormatPNG:
+		args = []string{"-selection", "clipboard", "-t", pngTarget, "-i"}
+
+	default:
+		return clipboard.ErrUnsupported
 	}
 
-	// Write the clipboard payload to xclip.
-	_, writeErr := stdin.Write(item.Data)
+	if err := clipboard.Validate(item); err != nil {
+		return err
+	}
 
-	// Close stdin so xclip receives EOF and knows
-	// that there is no more input.
-	closeErr := stdin.Close()
+	cmd := x.command(ctx, args...)
+	cmd.Stdin = bytes.NewReader(item.Data)
 
-	// Wait for xclip to finish.
-	waitErr := cmd.Wait()
-
-	// Handle errors from writing the payload.
-	if writeErr != nil {
+	// xclip forks into the background to serve the selection and the parent exits once it owns it;
+	// with a bytes.Reader on Stdin, exec copies the data in a goroutine and Run waits for it.
+	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		return errors.Join(clipboard.ErrUnavailable, writeErr)
-	}
-
-	// Handle errors while closing stdin.
-	if closeErr != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		return errors.Join(clipboard.ErrUnavailable, closeErr)
-	}
-
-	// Handle errors reported by xclip itself.
-	if waitErr != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		return errors.Join(clipboard.ErrUnavailable, waitErr)
+		return errors.Join(clipboard.ErrUnavailable, fmt.Errorf("xclip write: %w", err))
 	}
 
 	return nil

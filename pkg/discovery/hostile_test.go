@@ -168,23 +168,34 @@ func TestHostileBeaconsOverRealSocket(t *testing.T) {
 	} {
 		_, _ = atk.Write(pkt)
 	}
-	time.Sleep(200 * time.Millisecond)
-
-	if n := len(victim.Peers()); n != 0 {
-		t.Fatalf("hostile datagrams produced %d peers", n)
-	}
-
+	// Do NOT sleep and then assert "no peers": that also holds when the hostile
+	// datagrams were never processed. The registry reads one UDP socket in order,
+	// so a genuine beacon sent AFTER them can only be registered after every
+	// hostile datagram has been processed. Wait for that positive event, then
+	// require that the genuine peer is the ONLY one: anything a hostile datagram
+	// managed to register would be present by now.
 	genuine, _ := json.Marshal(signed(authFor(t, "shared"), "friend", "127.0.0.1:7000", time.Now()))
 	_, _ = atk.Write(genuine)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if ps := victim.Peers(); len(ps) == 1 && ps[0].ID == "friend" {
-			return
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		found := false
+		for _, p := range victim.Peers() {
+			found = found || p.ID == "friend"
+		}
+		if found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("registry stopped working after hostile input (genuine beacon never registered)")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("registry stopped working after hostile input")
+
+	ps := victim.Peers()
+	if len(ps) != 1 || ps[0].ID != "friend" {
+		t.Fatalf("hostile datagrams registered peers: %+v", ps)
+	}
 }
 
 func freeUDPPort(t *testing.T) int {

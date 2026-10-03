@@ -3,11 +3,37 @@ package clipboard
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"strings"
 )
 
 // X11Clipboard implements the Clipboard interface using xclip.
-type X11Clipboard struct{}
+type X11Clipboard struct {
+	// Display, if set, is the X display xclip talks to (for example ":97"), overriding
+	// $DISPLAY and ignoring $XAUTHORITY. Empty means "use the process environment", which
+	// is what the daemon does. Tests set it to a private server so that they can never touch
+	// the developer's real clipboard.
+	Display string
+}
+
+// command builds an xclip invocation for this clipboard's display.
+func (x *X11Clipboard) command(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "xclip", args...)
+
+	if x.Display != "" {
+		env := make([]string, 0, len(os.Environ())+1)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "DISPLAY=") || strings.HasPrefix(kv, "XAUTHORITY=") || strings.HasPrefix(kv, "WAYLAND_DISPLAY=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = append(env, "DISPLAY="+x.Display)
+	}
+
+	return cmd
+}
 
 // Compile-time assertion to ensure X11Clipboard implements Clipboard.
 var _ Clipboard = (*X11Clipboard)(nil)
@@ -29,13 +55,7 @@ func (x *X11Clipboard) Read(
 	//
 	// -selection clipboard -> use the CLIPBOARD selection
 	// -o                   -> output clipboard contents to stdout
-	cmd := exec.CommandContext(
-		ctx,
-		"xclip",
-		"-selection",
-		"clipboard",
-		"-o",
-	)
+	cmd := x.command(ctx, "-selection", "clipboard", "-o")
 
 	// Execute xclip and capture its stdout.
 	data, err := cmd.Output()
@@ -95,13 +115,7 @@ func (x *X11Clipboard) Write(
 	//
 	// -selection clipboard -> use the CLIPBOARD selection
 	// -i                   -> read clipboard data from stdin
-	cmd := exec.CommandContext(
-		ctx,
-		"xclip",
-		"-selection",
-		"clipboard",
-		"-i",
-	)
+	cmd := x.command(ctx, "-selection", "clipboard", "-i")
 
 	// Create a pipe connected to xclip's stdin.
 	stdin, err := cmd.StdinPipe()

@@ -3,29 +3,55 @@ package clipboard
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"testing"
 	"time"
 )
 
-func TestX11ClipboardRoundTrip(t *testing.T) {
-	// This is an environment-dependent integration test.
-	//
-	// A real X11/XWayland display is required for xclip to work.
-	// Skip the test when no display is available, such as in a
-	// headless local environment.
-	if os.Getenv("DISPLAY") == "" {
-		t.Skip(
-			"skipping X11 clipboard test: DISPLAY environment variable not set",
-		)
-	}
+// privateDisplay starts a throwaway Xvfb X server and returns its display name, or skips the
+// test. Tests must NEVER use the ambient $DISPLAY: on a developer's desktop that is the real
+// clipboard, and this test used to overwrite it on every `go test` run.
+func privateDisplay(t *testing.T) string {
+	t.Helper()
 
-	// If xclip is not installed, skip the test instead of treating
-	// the missing system dependency as an application bug.
 	if _, err := exec.LookPath("xclip"); err != nil {
 		t.Skip("xclip is not installed")
 	}
+	if _, err := exec.LookPath("Xvfb"); err != nil {
+		t.Skip("Xvfb is not installed; refusing to run clipboard tests against the real $DISPLAY")
+	}
+
+	for n := 90; n < 190; n++ {
+		if _, err := os.Stat(fmt.Sprintf("/tmp/.X11-unix/X%d", n)); err == nil {
+			continue // in use
+		}
+
+		display := fmt.Sprintf(":%d", n)
+		cmd := exec.Command("Xvfb", display, "-nolisten", "tcp", "-screen", "0", "64x64x8")
+		if err := cmd.Start(); err != nil {
+			t.Skipf("cannot start Xvfb: %v", err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+
+		for i := 0; i < 100; i++ {
+			if _, err := os.Stat(fmt.Sprintf("/tmp/.X11-unix/X%d", n)); err == nil {
+				return display
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Skip("Xvfb did not come up")
+	}
+
+	t.Skip("no free X display number")
+	return ""
+}
+
+func TestX11ClipboardRoundTrip(t *testing.T) {
+	// An environment-dependent integration test: needs xclip and Xvfb. It runs against a
+	// PRIVATE X server, never the ambient $DISPLAY.
+	display := privateDisplay(t)
 
 	// Create a timeout so the test cannot hang forever if the
 	// X11/XWayland clipboard is unavailable.
@@ -35,7 +61,7 @@ func TestX11ClipboardRoundTrip(t *testing.T) {
 	)
 	defer cancel()
 
-	clipboard := &X11Clipboard{}
+	clipboard := &X11Clipboard{Display: display}
 
 	// Use deterministic test data instead of whatever happens
 	// to be in the user's clipboard.

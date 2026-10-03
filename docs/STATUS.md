@@ -155,6 +155,14 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 - **Treat every LAN peer as hostile.** Discovery is not authentication; beacons and frames are unauthenticated input.
 - **Validate before allocating.** Every network length is bounds-checked first, and buffers grow with bytes actually received.
 - **Do not invent performance numbers.** Distinguish target / measurement / benchmark / acceptance criterion; record real output.
+- **Cross-process claims need cross-process proof (owner rule, 2026-10-03).** Any claim about behaviour that spans processes
+  (the daemon sends X, a peer receives Y, a flag changes what goes on the wire, a service starts) must be proven by a
+  daemon-level or e2e test, never by unit tests alone. Three times a unit-level test proved nothing while an e2e test found
+  the truth (the six weak tests of M2.6, a mutation check whose mutant never compiled, and a commit claiming the daemon
+  announced large items when main.go was never changed).
+- **A mutation check only counts if it is shown to compile AND fail.** Record the mutant, that it built, and the specific test that
+  failed; a build error or "ok" with a filtered output is not evidence. Check the exit status and the failing test's name,
+  never a grep that can hide a compile error.
 - Wrap errors with context; honour `context.Context` everywhere; no goroutine may outlive its context.
 - Honour earlier design decisions: simple explicit wire format (no protobuf unless a benchmark proves it necessary);
   **lazy transfer** for large payloads (send a reference, stream on demand; no eager multi-MB pushes); Noise_XX pairing

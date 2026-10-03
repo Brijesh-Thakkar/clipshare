@@ -163,7 +163,7 @@ start_daemon() {
   if [ "$style" = new ]; then
     ip netns exec "$ns" env "PATH=$TMP/fakebin:$PATH" "DISPLAY=:fake" "FAKE_CLIP_FILE=$TMP/clip-$name" \
       "$bin" -listen ":${TCP_PORT}" -bcast "$bcast" -bcast-listen ":${UDP_PORT}" \
-      -password-file "$TMP/secret" -interval 200ms -log-level debug \
+      -password-file "$TMP/secret" -interval 200ms -clipboard-backend xclip -log-level debug \
       > "$TMP/$name.log" 2>&1 &
   else
     # Pre-fix daemon: original flag set, password on the command line.

@@ -54,6 +54,16 @@ message sizes/timing, and the internet (LAN only by design).
 | A5 reads the password from `ps` / `/proc` | `-password-file` (0600, owner-checked) or stdin; `-password` deprecated with a warning | secret tests |
 | Clipboard/password in logs | Audit + static AST tripwire + daemon e2e sentinel check | logaudit test |
 
+### Protocol v3 header (M3)
+
+The 16-byte message header is sent in the clear because the receiver needs the length and type before it can decrypt.
+It is **authenticated**: the exact bytes are the AEAD's associated data, so changing the version, type, flags, format or
+length (or relabelling a text clip as an image, or a clip as a fetch) makes decryption fail; every header bit is tested.
+What an eavesdropper (A1) now additionally learns: the message type and the clipboard format (for example "an image
+was copied"), on top of the sizes and timing they could already see. Header parsing is a new hostile-input surface and is
+fuzzed (`FuzzParseHeader`, `FuzzReadMessage`); lengths are checked before any allocation. A peer on another protocol
+version is reported to the operator from an authenticated beacon, so the report cannot be forged by a stranger.
+
 ## 5. What is NOT protected (read this)
 
 1. **Anyone with the password is fully trusted (A4).** No per-device

@@ -261,6 +261,14 @@ The parts that need a real login session cannot be automated safely. After insta
 
 ---
 
+## Compatibility
+
+ClipShare speaks wire protocol **version 3**, a breaking change from earlier builds. All peers on a network must run the same
+version: there is no negotiation. A peer on another version is reported in the log ("peer speaks an OLDER protocol ...
+upgrade all ClipShare peers") instead of failing silently. The format is specified in [`docs/WIRE.md`](docs/WIRE.md).
+
+---
+
 ## Configuration
 
 Settings are resolved in this order, later layers overriding earlier ones:
@@ -385,8 +393,9 @@ clipshare/
 │   ├── config/                 # defaults -> YAML -> flags configuration loader
 │   ├── crypto/                 # Argon2id + HKDF, AES-256-GCM, replay protection, beacon HMAC
 │   ├── discovery/              # authenticated UDP peer discovery registry and beaconing
-│   ├── protocol/               # length-prefixed frame format
+│   ├── protocol/               # v3 message header and framing (see docs/WIRE.md)
 │   ├── sdnotify/               # systemd readiness notifications (stdlib only)
+│   ├── wire/                   # joins clipboard items, the v3 header and the sealed body
 │   ├── secret/                 # loads the password from a protected file or stdin
 │   ├── sync/                   # De-duplication and state synchronization engine
 │   └── transport/              # TCP client/server with connection limits

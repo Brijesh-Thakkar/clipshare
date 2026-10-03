@@ -1054,6 +1054,86 @@ Mutants for security-critical code were applied to a working tree and restored; 
 
 ---
 
+## 2026-10-03 — M3 step 1: the versioned v3 header (BREAKING) — design record for review
+
+Spec: `docs/WIRE.md`. Code: `pkg/protocol/header.go`, `pkg/crypto/seal.go`, `pkg/wire`, `pkg/discovery`.
+**Context:** the pre-M3 wire was `[u32 len][u8 format=1][v2 envelope]` with no magic, no version, no flags and no
+room to grow, plus an envelope that carried its own version byte. M3 needs images, lazy transfer and conflict
+resolution; M4 needs a compression flag; pairing needs a key-mode. Every one of those changes the bytes, so the
+format is changed once, deliberately, first.
+**Options considered:**
+- (A) Keep the two layers and add fields to the envelope. Rejected: the receiver needs the length and type *before*
+  decryption, so they cannot live inside it; and two version numbers invite disagreement.
+- (B) One fixed plaintext header + sealed body, with the exact header bytes as AAD. **Chosen.**
+- (C) Encrypt the header too, to hide type/format/length. Rejected: the receiver must know the length to bound its
+  allocation before it can decrypt, and there is no handshake to derive a per-connection key. Cost accepted: an
+  eavesdropper now also sees the message type and format (text vs image), in addition to sizes and timing, which were
+  already visible. Recorded in the threat model.
+**Decisions (each tested; see `pkg/protocol/header_test.go`):**
+1. **16 bytes, fixed, big endian:** magic `CLSH`, version, type, flags(16), format(16), reserved(16, must be 0), length(32).
+   Magic at offset 0 and version at offset 4 are fixed *for all future versions*, and the version is checked before any
+   other field, so any build can say "unsupported version N, peer is NEWER/OLDER" rather than misparse.
+2. **Numeric format registry, not a MIME string:** fixed width cannot overflow or carry control characters; `html` has an
+   id but is refused (reserved so it is never reused).
+3. **Flags fail closed.** A receiver refuses any flag it does not implement. Reserved: compression (+algorithm) for M4,
+   stream/chunk semantics for lazy transfer, and a key-mode nibble for a future Noise pairing. v3 refuses all of them.
+4. **Message types now: clip (implemented), ref/fetch/data (defined for lazy transfer, not implemented),** plus reserved
+   ranges for pairing and experiments. An unimplemented-but-defined type is framed, then refused *with a logged reason*.
+5. **AAD = header(16) || sender || timestamp.** Previously: version || sender || timestamp || len(format) || format.
+   Now version, type, flags, format and length are all authenticated; flipping each of the 128 header bits is tested.
+   Mutation-checked: leaving out the last header byte, or zeroing the type byte, fails specific tests.
+6. **No version negotiation.** One accepted version. The shared-password model has no handshake to negotiate in, and a
+   silent downgrade is an attack surface; the loud failure *is* the feature. Mismatch is reported (below).
+7. **Legacy detection is a heuristic:** a pre-v3 frame starts with a 4-byte length (<= 10 MiB, so first byte 0) and the
+   format byte 1 at offset 4. Random garbage matching that is reported as "old peer" (harmless wrong hint, never a
+   security decision). The authoritative signal is the authenticated beacon (below).
+8. **Beacons carry the signed protocol version.** An *authenticated* beacon from another version (including a pre-v3 peer,
+   recognised by verifying its old signing format) is not registered but is reported at WARN, throttled, with "upgrade all
+   peers". Unauthenticated claims produce no report, so the message cannot be used to spam the operator.
+9. **HKDF purpose labels are unchanged** (`"clipshare v2 message key"`, `"... beacon auth key"`). They name key *purposes*,
+   not the protocol version; renaming them would also have broken recognising pre-v3 beacons. Honest consequence: a v2 and
+   a v3 node derive the same message key, so protection against cross-version confusion comes from the header magic/version
+   and the different AAD layout, not from key separation.
+10. **Layering:** `pkg/wire` is the only place that knows how a `clipboard.Item`, the header and the sealed body fit
+    together; the sync engine and dispatcher still move `clipboard.Item`s and do not branch on format (M3 requirement).
+**Observability (M3 step 2, built with each path):** every framing refusal has a specific error delivered through
+`OnFrameError` (tested per reason: truncated, bad magic, unknown format, oversized, pre-v3, other version, unsupported
+flag); pre-v3/other-version peers are WARN-level and visible at the default log level; unimplemented message types and
+crypto/format rejections are logged with their reason; the daemon process test waits on these events and was
+falsified by (a) not binding the header into the AAD and (b) disabling pre-v3 detection.
+**Side effects:** the transport handler now receives the remote address (closing an old deferred finding); log lines
+include `remote`.
+
+### OPEN QUESTIONS (need the owner's decision before the dependent steps are built)
+
+**Q1. What does "on demand" mean for lazy transfer without a control channel? (genuine ambiguity)** Bytes should move
+"only when the receiving side actually needs them", but a clipboard daemon cannot see a paste, and there is no IPC yet
+(M6). The wire design (ref/fetch/data) is the same under every option; the *trigger* differs:
+- (a) **Debounced pull.** The sender announces a `ref` to all peers; each receiver fetches only the *latest* ref, after a
+  short settle delay (e.g. 2 s) and only if it has not been superseded; superseded refs never move any bytes. Saves the
+  multi-MB push on every copy of a burst (copy, copy, copy), but a peer that is never used still downloads the final item.
+- (b) **Eager pull of the latest ref** (no delay). Same protocol, strictly simpler, less saving.
+- (c) **Manual:** a large item arrives as a reference and is fetched only on an explicit command. Needs IPC/CLI (M6), so
+  large items would not arrive by themselves in M3.
+- (d) **True laziness:** the receiver *owns the X selection* (a placeholder) and fetches the bytes when another application
+  actually requests the clipboard. `xclip` cannot do this (it needs the data up front); it needs an X11 protocol client
+  in-process, i.e. a pure-Go X11 library as a **new dependency** (not cgo). It is also the same dependency that
+  XFixes selection-change events (step 5) would need.
+**Recommendation:** implement (a) with the threshold and settle delay configurable, and make the X11-library question
+the next decision, since (d) and the re-copy fix (step 5) both hinge on it. Please say if you prefer another option or
+if (d) should be pursued in this milestone.
+**Q2. Copy metadata for conflict resolution (step 9).** The sealed body already carries a *send* timestamp, but
+last-writer-wins needs the *copy* time (a held item is sent later than it was copied) and a tie-break. Recommendation: put
+a small copy-metadata block (copy time in ms + a per-node sequence) *inside the sealed plaintext prefix* of a clip, not in
+the plaintext header: it is not needed before decryption, so it should not widen the header or its metadata leak. The
+header's reserved bytes stay for protocol use.
+**Q3. A pure-Go X11 client dependency?** Needed for XFixes events (replacing polling and fixing identical re-copies,
+step 5) and for option (d). If declined, step 5 falls back to cheaper polling via the `TARGETS`/`TIMESTAMP` approach, whose
+applicability depends on the application that owns the selection (unverified, see the earlier entry) and the re-copy
+papercut stays deferred with the reasoning written down.
+
+---
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

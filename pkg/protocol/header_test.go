@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"runtime"
@@ -258,5 +259,25 @@ func TestEmptyBodyAndExactLimitBoundary(t *testing.T) {
 	}
 	if _, err := ReadMessage(bytes.NewReader(raw), 999); !errors.Is(err, ErrPayloadTooLarge) {
 		t.Fatalf("one byte over the limit: got %v", err)
+	}
+}
+
+// The documented example in docs/WIRE.md. If this fails, either the code or the spec
+// changed; they must be changed together.
+func TestWireSpecExampleVector(t *testing.T) {
+	h := Header{Version: 3, Type: TypeClip, Flags: 0, Format: FormatText, Length: 60}
+	const want = "434c534803010000000100000000003c"
+	if got := hex.EncodeToString(h.Bytes()); got != want {
+		t.Fatalf("header example in docs/WIRE.md is out of date:\n got %s\nwant %s", got, want)
+	}
+
+	parsed, err := ParseHeader(h.Marshal())
+	if err != nil || parsed != h {
+		t.Fatalf("example does not parse back: %v", err)
+	}
+
+	// 60 = 44 bytes of sealed-body overhead + a 16-byte clipboard item.
+	if 60 != 44+16 {
+		t.Fatal("arithmetic in the spec example changed")
 	}
 }

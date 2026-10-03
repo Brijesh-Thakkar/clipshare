@@ -1,6 +1,6 @@
 # ClipShare — Status and Handoff
 
-Written at the end of milestone M2.5 (2026-10-01), updated after M2.6 (2026-10-03) so a fresh session can start cold.
+Written at the end of milestone M2.5 (2026-10-01), updated after M2.6 and during M3 (2026-10-03) so a fresh session can start cold.
 **Source of truth order when documents disagree: the code, then this file, then `docs/DECISIONS.md`
 (the append-only engineering log with the reasoning), then the README.** The README was wrong twice
 in this project's history; a test (`cmd/clipshare/readme_test.go`) now checks its flag/key/default
@@ -18,7 +18,7 @@ per-device identity.
 one, so the newest branch contains everything:
 
 `main` ← `baseline/m0-verify` ← `hardening/m1-security` ← `feat/m1.5-config` ← `chore/pre-m2-cleanups`
-← `feat/m2-systemd` ← `feat/m2.5-sync-cleanup` (~50 commits ahead of `main`) ← **`feat/m2.6-weak-tests`** (current).
+← `feat/m2-systemd` ← `feat/m2.5-sync-cleanup` (~50 commits ahead of `main`) ← `feat/m2.6-weak-tests` ← **`feat/m3-wire-format`** (current, M3 in progress).
 
 The owner reviews, merges and pushes. `pkg/ipc/` and `pkg/storage/` exist as **empty, untracked
 directories** (placeholders; `ipc` is the unbuilt M6 prerequisite).
@@ -41,20 +41,20 @@ Data path: `xclip` poll → `sync.Engine` (hash/dedupe) → `sync.Dispatcher` (s
 | `cmd/clipshare` | Daemon. `flags.go`: `parseOptions` resolves **defaults < YAML < explicit flags** using `flag.FlagSet.Visit` (so "unset" ≠ "zero"). `main.go`: parse → logging → `sdnotify.New()` (removes `NOTIFY_SOCKET` from env) → prerequisites (`DISPLAY`, `xclip`) → password → **Argon2id once** → engine, TCP server (limits), registry (authenticated, wired to the dispatcher), workers → `READY=1` → wait → `STOPPING=1`. `password.go`: `-password-file` (preferred) / deprecated `-password`. `logging.go`: `log/slog` default handler (the std `log` is routed through it at INFO); under journald (`JOURNAL_STREAM`) lines get `<N>` syslog priorities and no timestamp; `fatalf` exits 1 (retryable), `fatalConfig` exits **78** (EX_CONFIG, not retryable). `sender.go`: encrypts once per send (fresh timestamp/nonce), delivers the same ciphertext to every peer concurrently, returns the success count. `rejectlog.go`: throttled (1/5 s) log of refused connections. Tests include an AST tripwire that fails the build if any `log`/`slog`/`fatalf` call references payload or secret identifiers, and the README-vs-flags test. |
 | `pkg/clipboard` | `Format` (string; **only** `text/plain;charset=utf-8`), `Item{Data, Format}`, `Clipboard` interface. `X11Clipboard` shells out to `xclip -selection clipboard -o/-i`, text only; one process spawned per poll (default every 500 ms). Coverage is 47.5% because real-xclip tests skip without a display. |
 | `pkg/config` | `Config` fields/YAML keys/defaults: `listen_addr` `:9090`, `bcast_addr` `255.255.255.255:9999`, `bcast_listen` `:9999`, `poll_interval` 500ms (50ms–1h), `max_payload_size` 10481664 (= 10 MiB frame ceiling − `WireHeadroom` 4096), `log_level` `info`. Addresses are fully parsed (port 1–65535; UDP sockets IPv4-only; broadcast host must be an IP literal). **Rejects** unknown keys, multiple YAML docs, non-map roots, files >64 KiB, world-writable files, and any `password`/`passphrase`/`secret`/`key`/`psk` key (error points at `-password-file`). Default path honours an absolute `XDG_CONFIG_HOME`, else `~/.config/clipshare/config.yaml`; a missing default file means "run on defaults". Returns no config on any error. |
-| `pkg/crypto` | `Cipher`: password → **Argon2id** (64 MiB, t=3, p=4, RFC 9106 second option, ~43 ms measured) with a **fixed application salt** → master key → **HKDF-SHA256** sub-keys (message key; beacon-auth key). **Envelope v2:** `[0x02][sender 8][unix-ms timestamp 8][nonce 12 random][ciphertext][GCM tag 16]`; AAD = version‖sender‖timestamp‖len(format)‖format. **Replay protection after authentication:** timestamp within ±60 s and a bounded (4096) seen-(nonce,sender) cache that **fails closed** when full. `BeaconAuth`: HMAC-SHA256 sign/verify. The receive side is stateful (replay cache): one `Cipher` per process. v1 (SHA-256 key, no version byte) is intentionally unsupported. |
-| `pkg/discovery` | UDP broadcast beacons `{id, addr, ts, mac}` every 3 s; peers expire after 10 s. Beacons are HMAC-signed with a ±60 s freshness window; parser caps (1 KiB datagram, 128-byte fields, no control chars); table cap 64. A peer's address host is taken from the packet **source IP** (only the port comes from the beacon). **Peers are keyed by address**: a restarted peer (new random id, same address) replaces its stale entry. `SetOnNewPeer` fires, outside the registry lock, for a new/returning/restarted address. |
-| `pkg/protocol` | Frame `[u32 length][u8 format][data]`; **only format 0x01 (text)**; hard 10 MiB ceiling; `ReadFrameLimit` takes a stricter limit; the buffer grows as bytes arrive (never allocated from the declared length). **No version field, no magic, no flags** (M3 changes this). |
-| `pkg/transport` | `Server`: one frame per connection (`Limits.OnFrameError` reports every admitted connection that yields no valid frame); `Limits` enforced before any crypto — 32 concurrent connections, 4 per source IP, token bucket 5/s (burst 20) per IP, absolute 5 s frame read deadline, configurable max payload, bounded source table (4096). Tracks connections and waits for handlers on shutdown. `Send`: 5 s dial/write timeouts. The handler does **not** receive the peer's address. |
+| `pkg/crypto` | `Cipher`: password -> **Argon2id** (64 MiB, t=3, p=4, ~43 ms measured) with a **fixed application salt** -> master key -> **HKDF-SHA256** sub-keys (message key; beacon-auth key; labels still read "v2" and name purposes, not the protocol version). `Seal`/`Open`: sealed body `sender(8) || timestamp(8) || nonce(12) || ciphertext || tag(16)` (`SealOverhead` = 44); **AAD = the 16 header bytes verbatim || sender || timestamp**, so every header bit is authenticated. **Replay protection after authentication:** timestamp within +/-60 s and a bounded (4096) seen-(nonce,sender) cache that fails closed when full. `BeaconAuth`: HMAC-SHA256. The receive side is stateful: one `Cipher` per process. |
+| `pkg/discovery` | UDP broadcast beacons `{id, addr, proto, ts, mac}` every 3 s; peers expire after 10 s. Beacons are HMAC-signed (the protocol version is covered by the MAC) with a ±60 s freshness window; an **authenticated beacon from another protocol version (including a pre-v3 peer) is not registered but is reported via `SetOnIncompatible`** (daemon: WARN, throttled, "upgrade all peers"); parser caps (1 KiB datagram, 128-byte fields, no control chars); table cap 64. A peer's address host is taken from the packet **source IP** (only the port comes from the beacon). **Peers are keyed by address**: a restarted peer (new random id, same address) replaces its stale entry. `SetOnNewPeer` fires, outside the registry lock, for a new/returning/restarted address. |
+| `pkg/protocol` | **Wire protocol v3** (spec: `docs/WIRE.md`). Fixed 16-byte plaintext header: magic `CLSH`, version 3, message type, flags(16), format id(16), reserved(16, must be 0), length(32). Flags **fail closed** (reserved for compression, stream semantics, and a key-mode nibble for future Noise pairing; none accepted yet). Types: `clip` implemented; `ref`/`fetch`/`data` defined for lazy transfer but not implemented. Formats: text, png, html (reserved, unsupported). `ReadMessage` checks the declared length against the limit before reading and grows the buffer with bytes received; `WriteMessage` refuses to emit a header it would itself reject. Every refusal is a distinct error (bad magic, pre-v3 frame, other version NEWER/OLDER, unsupported flags, ...). |
+| `pkg/transport` | `Server`: one message per connection; the `Handler` receives `(remote net.Addr, protocol.Message)`. `Limits` enforced before any crypto: 32 concurrent connections, 4 per source IP, token bucket 5/s (burst 20) per IP, absolute 5 s read deadline, configurable max body, bounded source table (4096). `Limits.OnFrameError` reports every admitted connection that yields no valid message, with the specific error. `Send(ctx, addr, protocol.Message)`: 5 s dial/write timeouts. |
 | `pkg/sync` | `Engine`: polls (injectable ticker for tests), SHA-256 dedupe, echo suppression for remote writes (`OnRemoteItem`). **`Dispatcher`**: sends a local copy now if any peer is reachable, otherwise **holds one item (latest wins) for 30 s** and sends it when the registry reports a new peer; "delivered" means reached ≥1 peer; sends and holds share one lock so an older item can never land after a newer one. |
 | `pkg/secret` | Loads the password from a file (must be a regular file, owned by the current user, no group/other bits, ≤4 KiB, checked on the opened descriptor) or stdin (`-`). Injectable uid/stdin. |
 | `pkg/sdnotify` | stdlib-only `sd_notify`: `Ready`/`Stopping`/`Status`; no-op outside systemd; reads then unsets `NOTIFY_SOCKET`; accepts absolute-path and `@abstract` sockets only; strips newlines from status text. |
+| `pkg/wire` | The only place that joins `clipboard.Item`, the v3 header and the sealed body: `SealItem` (states the body length in the header, binds the header into the sealed body) and `OpenItem` (refuses non-clip types, maps format ids, authenticates header+body, applies replay checks). The engine and dispatcher stay format-agnostic. |
 | `deployments/systemd/` | `clipshare.service` (**user** unit, `Type=notify`, `LoadCredential=` password, `Restart=on-failure`, `RestartPreventExitStatus=78 243`, sandboxing), `install.sh` (install/uninstall/status; refuses root; requires a 0600 password file; never overwrites it), `systemd-test.sh` (36 checks against the real user manager + private Xvfb + a guard shim that makes touching the real clipboard impossible). |
 | `scripts/` | `lan-test.sh` — two-real-machine smoke test (GATE A), **never run**. `netns-test.sh` — two daemons in network namespaces with a virtual switch + a negative control that builds the pre-fix commit (`d19e27f^`) and must fail on it; needs root; validated only inside a privileged container. |
 | `test/e2e` | Multi-node loopback tests; a **real-daemon process test** (hostile TCP/UDP input, replay, secrets-in-logs, exit codes, journald prefixes, early-copy delivery, sd_notify via a fake socket); install-script tests. |
 | CI (`.github/workflows/go.yml`) | gofmt check, vet, build, `-race` tests under `xvfb-run`, linux/amd64 + darwin/arm64 build check (darwin builds but cannot work: X11-only), and a **non-blocking** netns job (unverified on GitHub runners; remove `continue-on-error` after one green run). |
 
-**Wire summary today:** `[u32 len][u8 format=1][ envelope v2 ]` over one TCP connection per item;
-beacons are JSON over UDP broadcast. Coverage snapshot (not a target): cmd 46.0%, clipboard 47.5%,
+**Wire summary today (v3, BREAKING vs earlier builds):** `[16-byte header][sealed body]` over one TCP connection per message (`docs/WIRE.md`); beacons are signed JSON over UDP broadcast. Coverage snapshot (not a target): cmd 46.0%, clipboard 47.5%,
 config 96.0%, crypto 87.2%, discovery 90.0%, protocol 84.4%, sdnotify 91.7%, secret 84.8%, sync 93.7%,
 transport 86.2%.
 
@@ -72,7 +72,9 @@ transport 86.2%.
 
 | M2.6 weak tests | `m2.6-weak-tests` (`feat/m2.6-weak-tests`) | The six absence-after-sleep tests rewritten around observed events, each shown falsifiable; `transport.Limits.OnFrameError` added so rejected frames are observable; `go test -race -count=20 ./...` stable. |
 
-**Untouched:** M3 (wire format + images), M4 (compression — **GATE C**: show measurements first, owner
+| M3 wire format + images | _in progress_ (`feat/m3-wire-format`) | **Done:** step 1 (v3 header, AAD, `pkg/wire`, beacon version, specification `docs/WIRE.md`) and step 2 for those paths (observable rejection events). **Not started:** steps 3-10 (format enum use, X11 image I/O, change detection / re-copy, polling-cost benchmark, lazy transfer, binary dedupe, conflict resolution, e2e/netns image tests). **Paused for owner review at the end of step 1; see the OPEN QUESTIONS in `DECISIONS.md`.** |
+
+**Untouched:** M4 (compression — **GATE C**: show measurements first, owner
 decides), M5 (open-source hygiene: CONTRIBUTING, CODE_OF_CONDUCT, CI coverage/arm64, `docs/MEASUREMENTS.md`),
 M6 (tray app — **GATE D**: likely defer; needs an IPC channel first).
 
@@ -96,7 +98,7 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 6. Peers that appear after a copy was already delivered to someone else do not receive it (by design).
 7. The watcher swallows all clipboard read errors silently, so a broken `xclip` mid-run is invisible.
 8. `sendBeacon` ignores resolve/send errors (config validation catches most bad values at startup).
-9. `transport.Server`'s handler lacks the peer address, so receive/reject logs cannot name the peer.
+9. ~~`transport.Server`'s handler lacks the peer address~~ — fixed in M3 (handler receives the remote address; logs include `remote`).
 10. `-password` (deprecated, leaks via `ps`/history) is still accepted; removal is planned for "a later release".
 
 **Security limitations (accepted for the shared-password model; see `THREAT_MODEL.md`)**
@@ -171,7 +173,7 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 - Human gates: **GATE A** deferred; **GATE B** decided (secret file); **GATE C** compression (measure first, owner decides);
   **GATE D** tray app (cost/benefit first, owner decides).
 
-## 6. What M3 needs to do, and why it is a breaking change
+## 6. What M3 needs to do, and why it is a breaking change (step 1 DONE; see the M3 row above)
 
 **Goal:** multi-format support (images first) — but do the **wire format FIRST**, as one deliberate breaking change, before any
 feature work piles on.

@@ -1171,6 +1171,60 @@ never reused across versions.
 
 ---
 
+## 2026-10-03 — Owner decisions on the three M3 questions, and the X11 dependency choice
+
+**Q1 (lazy transfer) — decided: (a) debounced pull. What it does and does NOT buy (be precise):**
+it is **not lazy transfer**. Option (d), where the receiver owns the X selection and fetches bytes only when another application
+asks for the clipboard, is the only genuinely lazy design, because it avoids transferring bytes the receiver never pastes.
+Debounced pull still transfers every item that survives a settle delay to every peer; its real benefit is **skipping redundant
+transfers when several items are copied in quick succession** (only the latest reference is fetched; superseded ones never move
+bytes). The docs and code therefore call it *debounced pull* (config/identifiers: `debounced_pull`, not "lazy"). (d) is recorded as
+the eventual target once the X11 work lands. (The wire message types `ref`/`fetch`/`data` support both.)
+**Q2 (copy metadata) — decided: inside the sealed body.** Besides keeping the header minimal, there is a privacy reason: putting
+copy time in the plaintext header would leak copy timing to a passive observer, on top of the message type and format that the
+header already exposes (documented in the threat model). Sealed, the observer still sees sizes and send times but not when the
+user actually copied (held items are sent later than they were copied) nor a per-node copy counter.
+**Q3 (pure-Go X11 client) — decided: yes, with conditions. Chosen library: `github.com/jezek/xgb` (v1.3.1).**
+Conditions and how this satisfies them (all verified by inspecting the module, not from memory):
+- *Pure Go, no cgo:* 0 files import "C"; `go.mod` has **no dependencies at all** (transitive set is empty).
+- *License compatible with MIT:* BSD-3-Clause (XGB Authors; the Go-style text). Permissive; a binary distribution must carry the
+  copyright notice, already on the M5 list (dependency notices).
+- *Actively maintained:* releases v1.0.0 (2022-02), v1.0.1, v1.1.0 (2022-11), v1.1.1 (2023-11), v1.2.0 (2025-11), v1.3.0 (2026-01),
+  v1.3.1 (2026-04); the cadence has picked up, not faded. It is a fork carrying on the archived original.
+- *Provides what we need:* the `xfixes` package has `SelectSelectionInput` and `SelectionNotifyEvent` (owner, selection timestamp),
+  `xproto` has the selection/atom calls, and the connection code reads `$DISPLAY` and `$XAUTHORITY` (works with XWayland's
+  per-session auth file).
+- *Behind the clipboard abstraction, nothing X11-specific leaking:* see "Interface" below.
+**Alternatives rejected:**
+- `github.com/BurntSushi/xgb` (the original): no commit since 2021-01 and superseded by the fork; same license. Rejected as unmaintained.
+- `github.com/jezek/xgbutil`: a higher-level toolkit (event loop, EWMH, ICCCM) on top of xgb; we need three small calls, not a toolkit,
+  and it enlarges the audit surface. Rejected.
+- `github.com/linuxdeepin/go-x11-client`: pure Go, but **GPL-3.0**, incompatible with an MIT project. Rejected (hard no).
+- `golang.design/x/clipboard`: actively maintained, but uses **cgo** on Linux (2 files). Rejected: violates the non-negotiable.
+- `atotto/clipboard` and similar: shell out to xclip/xsel; give no change events (it is what we already have).
+- Writing a minimal X11 client in-tree (~400-600 lines: connection setup with MIT-MAGIC-COOKIE, QueryExtension, XFixes, event
+  decode): viable and dependency-free, but we would own protocol-level bugs that xgb's generated code (from the X protocol XML)
+  has already shaken out. It is the **named fallback**, below.
+**Maintenance risk and what happens if it goes unmaintained:**
+- The X11 wire protocol has been frozen for two decades and ~70k of xgb's lines are generated from protocol XML, so protocol drift is
+  not the risk; the risk is bugs in the small hand-written core (connection, auth, event loop) and a future Go-language
+  incompatibility (its `go.mod` says `go 1.11`, the least restrictive). Single maintainer fork: bus-factor risk is real.
+- *Fallback to polling is cheap and permanent:* the current xclip-based backend stays in the tree as a first-class backend behind the
+  same interface (`clipboard_backend: auto|xclip`, `auto` = events with a runtime fall-back to xclip polling if the X connection or
+  the XFixes extension is unavailable). That path is today's code plus the cheaper-polling work below; switching is a one-line
+  config change, not a rewrite. Cost of losing events: back to polling, and the identical-re-copy papercut returns.
+- *If xgb must be dropped:* only three packages are imported (`xgb`, `xproto`, `xfixes`), all BSD-3, so they can be **vendored**
+  verbatim (the license allows it), or replaced by the in-tree minimal client. Estimated effort: a day or two, bounded by the
+  small API surface used. We pin the version in `go.sum` and run `go mod verify`.
+**Interface (the owner's "ClipboardStrategy" condition).** There is no type with that name in the code; the existing abstraction is
+`clipboard.Clipboard` (`Read`/`Write`). It is evolved, not replaced: `Formats(ctx)` (what is on the clipboard now) is added, and
+**optional capabilities** are expressed as separate interfaces a backend may implement (`Notifier`: change events as opaque tokens).
+No X11 types appear in any of them, and the X11 code moves out of `pkg/clipboard` into `pkg/clipboard/x11`, so importing the
+clipboard package (as the engine, wire and cmd do) does **not** pull in xgb. A future Wayland backend implements the same
+interfaces in its own package and inherits nothing from X11.
+
+---
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

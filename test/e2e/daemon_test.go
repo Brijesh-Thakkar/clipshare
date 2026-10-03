@@ -523,6 +523,13 @@ func TestCopyMadeBeforeDiscoveryIsDeliveredWhenAPeerAppears(t *testing.T) {
 }
 
 // fakeSystemd is a unixgram socket standing in for systemd's $NOTIFY_SOCKET.
+//
+// It has NO background reader. A datagram sent with sendto() to a unix socket
+// is queued before the sender's call returns, so once the daemon process has
+// exited (or has been seen to do something after sending), everything it ever
+// sent is already in the queue and drain() reads all of it. That makes "the
+// daemon never sent READY" a statement about a COMPLETE queue, not about how
+// long a goroutine happened to have to run.
 type fakeSystemd struct {
 	path string
 	conn net.PacketConn
@@ -537,24 +544,30 @@ func newFakeSystemd(t *testing.T) *fakeSystemd {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeSystemd{path: path, conn: c}
 	t.Cleanup(func() { c.Close() })
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, _, err := c.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			f.mu.Lock()
-			f.msgs = append(f.msgs, string(buf[:n]))
-			f.mu.Unlock()
+	return &fakeSystemd{path: path, conn: c}
+}
+
+// drain moves every queued datagram into msgs. The short deadline only ends the
+// loop once the queue is empty; it is not what decides whether a datagram exists.
+func (f *fakeSystemd) drain() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	buf := make([]byte, 4096)
+	for {
+		_ = f.conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		n, _, err := f.conn.ReadFrom(buf)
+		if err != nil {
+			return
 		}
-	}()
-	return f
+		f.msgs = append(f.msgs, string(buf[:n]))
+	}
 }
 
 func (f *fakeSystemd) has(msg string) bool {
+	f.drain()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, m := range f.msgs {
@@ -568,6 +581,8 @@ func (f *fakeSystemd) has(msg string) bool {
 }
 
 func (f *fakeSystemd) all() []string {
+	f.drain()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.msgs...)
@@ -614,9 +629,18 @@ func TestFailedStartupNeverSendsReady(t *testing.T) {
 
 	cmd := exec.Command(bin) // no password source: exits 78
 	cmd.Env = fakeXclipEnv(t, "NOTIFY_SOCKET="+sd.path, "HOME="+t.TempDir(), "XDG_CONFIG_HOME=")
-	_, _ = cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
 
-	time.Sleep(200 * time.Millisecond) // let any (wrong) datagram arrive
+	// Positive facts first: the daemon really did run, fail and exit with the
+	// config status, and said why. Only then is the (complete) queue inspected.
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 78 {
+		t.Fatalf("expected the daemon to fail with status 78, got %v", err)
+	}
+	if !strings.Contains(string(out), "password is required") {
+		t.Fatalf("the daemon did not fail for the expected reason: %q", out)
+	}
+
 	if sd.has("READY=1") {
 		t.Fatalf("a daemon that failed to start sent READY=1: %q", sd.all())
 	}

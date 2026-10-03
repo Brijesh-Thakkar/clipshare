@@ -151,6 +151,31 @@ func main() {
 	registry.SetAuthenticator(cph.BeaconAuth())
 	registry.SetLegacyAuthenticator(cph.LegacyBeaconAuth()) // recognise (never accept) pre-v3 peers
 
+	// Debounced pull: large items are announced and fetched on request (see pull.go). The sealed copy
+	// of an announced item is kept for two minutes at most, one item at a time.
+	pulls := &pullService{
+		cph:        cph,
+		self:       senderID,
+		threshold:  cfg.PullThreshold,
+		maxContent: cfg.MaxPayloadSize,
+		port:       uint16(server.Addr().(*net.TCPAddr).Port),
+		snaps:      syncengine.NewSnapshots(2 * time.Minute),
+		serving:    make(chan struct{}, maxConcurrentFetchServes),
+		request:    transport.Request,
+	}
+	pulls.puller = syncengine.NewPuller(syncengine.PullConfig{
+		Settle: cfg.PullSettle,
+		Fetch:  pulls.fetch,
+		Newer: func(from [8]byte, m syncengine.Meta) bool {
+			return engine.Newer(from, m)
+		},
+		Apply: func(ctx context.Context, item clipboard.Item, from [8]byte, m syncengine.Meta) (syncengine.Result, error) {
+			return engine.ApplyRemote(ctx, item, from, m)
+		},
+		OnEvent: logPullEvent,
+	})
+	defer pulls.puller.Stop()
+
 	// A copy made before any peer is known is held and delivered when one
 	// appears, instead of being silently dropped.
 	dispatcher := syncengine.NewDispatcher(
@@ -194,14 +219,16 @@ func main() {
 
 	// Start the TCP server.
 	go func() {
-		err := server.Serve(ctx, func(remote net.Addr, msg protocol.Message) {
+		err := server.ServeReply(ctx, func(remote net.Addr, msg protocol.Message, reply transport.Replier) {
 			slog.Debug("received message",
 				"remote", remote.String(), "type", msg.Header.Type.String(),
 				"format", uint16(msg.Header.Format), "bytes", len(msg.Body))
 
-			// Only clip messages exist so far; the other defined types belong to lazy
-			// transfer, which this build does not implement. Say so instead of silently
-			// ignoring them.
+			// ref, fetch and data belong to debounced pull.
+			if pulls.handle(ctx, remote, msg, reply) {
+				return
+			}
+
 			if msg.Header.Type != protocol.TypeClip {
 				slog.Warn("rejected incoming clipboard message",
 					"remote", remote.String(), "reason", "message type not supported by this build: "+msg.Header.Type.String())

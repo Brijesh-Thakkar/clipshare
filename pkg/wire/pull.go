@@ -26,6 +26,9 @@ var (
 	// ErrBadRef: the ref plaintext is truncated or of an unknown shape.
 	ErrBadRef = errors.New("malformed ref")
 
+	// ErrGone: the sender answered that it no longer has the announced item (authenticated).
+	ErrGone = errors.New("the sender no longer has the announced item")
+
 	// ErrRefMismatch: delivered data is not what the ref announced (token, size or hash differ).
 	ErrRefMismatch = errors.New("data does not match its ref")
 )
@@ -38,6 +41,15 @@ type Ref struct {
 	Hash   [32]byte // SHA-256 of the content bytes
 	Token  Token
 	Port   uint16 // the sender's transport port; the host is the connection's source address
+}
+
+// NewRef describes item for an announcement: its size and SHA-256 are computed here, so a Ref cannot
+// disagree with the item it announces.
+func NewRef(item clipboard.Item, meta CopyMeta, token Token, port uint16) (Ref, error) {
+	if _, err := FormatID(item.Format); err != nil {
+		return Ref{}, err
+	}
+	return Ref{Meta: meta, Format: item.Format, Size: uint64(len(item.Data)), Hash: sha256.Sum256(item.Data), Token: token, Port: port}, nil
 }
 
 const refLen = metaLen + 8 + 32 + 16 + 2
@@ -150,19 +162,41 @@ func SealData(c *crypto.Cipher, sender crypto.SenderID, token Token, item clipbo
 	return seal(c, sender, protocol.TypeData, id, p)
 }
 
+// SealGone builds the reply to a fetch for an item the sender no longer holds: a data message with no
+// format and only the token.
+func SealGone(c *crypto.Cipher, sender crypto.SenderID, token Token) (protocol.Message, error) {
+	return seal(c, sender, protocol.TypeData, protocol.FormatNone, token[:])
+}
+
 // OpenData authenticates a data reply and verifies it is exactly what ref announced: same token,
 // format, size and SHA-256. Images are validated like any image from a peer.
 func OpenData(c *crypto.Cipher, m protocol.Message, ref Ref) (clipboard.Item, error) {
-	format, err := Format(m.Header.Format)
-	if m.Header.Type == protocol.TypeData && err != nil {
-		return clipboard.Item{}, err
+	if m.Header.Type != protocol.TypeData {
+		return clipboard.Item{}, fmt.Errorf("%w: %s", ErrUnexpectedType, m.Header.Type)
 	}
+
+	gone := m.Header.Format == protocol.FormatNone
+
+	var format clipboard.Format
+	if !gone {
+		var err error
+		if format, err = Format(m.Header.Format); err != nil {
+			return clipboard.Item{}, err
+		}
+	}
+
 	p, _, err := open(c, m, protocol.TypeData)
 	if err != nil {
 		return clipboard.Item{}, err
 	}
 	if len(p) < len(ref.Token) || !equalToken(p[:len(ref.Token)], ref.Token) {
 		return clipboard.Item{}, fmt.Errorf("%w: token", ErrRefMismatch)
+	}
+	if gone {
+		if len(p) != len(ref.Token) {
+			return clipboard.Item{}, fmt.Errorf("%w: a gone reply carries content", ErrRefMismatch)
+		}
+		return clipboard.Item{}, ErrGone
 	}
 	data := p[len(ref.Token):]
 	if format != ref.Format {

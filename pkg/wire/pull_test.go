@@ -158,3 +158,29 @@ func TestOpenDataRefusesAnotherFormat(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// "I no longer have it" is an authenticated reply, so it cannot be forged to make a receiver drop an item
+// it should have fetched, and it cannot be confused with a dropped connection.
+func TestGoneReplyIsAuthenticatedAndDistinct(t *testing.T) {
+	tx, rx := cipher(t, "pw"), cipher(t, "pw")
+	ref := sampleRef(clipboard.Item{Data: []byte("x"), Format: clipboard.FormatText})
+
+	m, err := SealGone(tx, sender, ref.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenData(rx, m, ref); !errors.Is(err, ErrGone) {
+		t.Fatalf("err = %v, want ErrGone", err)
+	}
+
+	// For some other token it is not "gone" for THIS item.
+	other, _ := SealGone(tx, sender, Token{5})
+	if _, err := OpenData(rx, other, ref); errors.Is(err, ErrGone) || err == nil {
+		t.Fatalf("a gone reply for another token was accepted as ours: %v", err)
+	}
+
+	// Wrong password: not gone, just invalid.
+	if _, err := OpenData(cipher(t, "other"), m, ref); errors.Is(err, ErrGone) || err == nil {
+		t.Fatalf("an unauthenticated gone reply was believed: %v", err)
+	}
+}

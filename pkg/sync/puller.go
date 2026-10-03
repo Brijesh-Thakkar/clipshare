@@ -20,7 +20,7 @@ import (
 
 // ErrGone is returned by a fetch when the sender no longer has the announced item (it was superseded or
 // expired). The Puller treats it as "superseded", not as a failure, and does not retry.
-var ErrGone = errors.New("the sender no longer has the announced item")
+var ErrGone = wire.ErrGone
 
 // Announcement is a verified ref plus where to fetch from.
 type Announcement struct {

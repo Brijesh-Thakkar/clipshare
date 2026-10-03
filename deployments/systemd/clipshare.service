@@ -7,6 +7,7 @@
 # has none of that and xclip would simply fail.
 #
 # Requires systemd >= 250 (LoadCredential= / %d in user units).
+# Type=notify needs a daemon built from this repository (it speaks sd_notify).
 
 [Unit]
 Description=ClipShare LAN clipboard sync
@@ -20,8 +21,13 @@ StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
-# `exec` (not `simple`) so a missing/unexecutable binary is reported as a failed start.
-Type=exec
+# The daemon sends READY=1 (sd_notify) only after its TCP listener, peer discovery
+# and workers are running, so `systemctl start` returns once ClipShare is really
+# serving, and a start that fails (bad config, no DISPLAY, port in use) is reported
+# as failed instead of "started". NotifyAccess defaults to the main process only.
+Type=notify
+# If READY=1 has not arrived in 30 s something is wrong; stop and let Restart= decide.
+TimeoutStartSec=30
 
 # xclip needs the session's display (DISPLAY, and XAUTHORITY under XWayland).
 # GNOME imports these into the user manager at login; other desktops must do it

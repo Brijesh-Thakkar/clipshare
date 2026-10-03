@@ -101,6 +101,10 @@ type Registry struct {
 	auth Authenticator
 	now  func() time.Time
 
+	// onNewPeer, if set, is called (never with mu held) when a peer address
+	// appears that was not in the registry, including a restarted peer.
+	onNewPeer func(Peer)
+
 	mu    sync.RWMutex
 	conn  *net.UDPConn
 	peers map[string]Peer
@@ -122,6 +126,14 @@ func NewRegistry(
 		peers:         make(map[string]Peer),
 		now:           time.Now,
 	}
+}
+
+// SetOnNewPeer registers a callback invoked when a peer address is first seen
+// (or reappears after a restart or expiry). It runs on the discovery goroutine,
+// outside the registry lock, so it must return quickly: signal a worker rather
+// than doing network I/O. Call before Start.
+func (r *Registry) SetOnNewPeer(f func(Peer)) {
+	r.onNewPeer = f
 }
 
 // SetAuthenticator makes the registry sign outgoing beacons and drop
@@ -350,20 +362,48 @@ func (r *Registry) registerBeacon(beacon Beacon) {
 		return
 	}
 
+	peer, isNew := r.insertPeer(beacon)
+
+	// Notify OUTSIDE the lock: the callback may call back into the registry.
+	if isNew && r.onNewPeer != nil {
+		r.onNewPeer(peer)
+	}
+}
+
+// insertPeer records the beacon and reports whether its address is new to the
+// registry. When the table is full and the beacon would add a peer, nothing is
+// stored and isNew is false.
+func (r *Registry) insertPeer(beacon Beacon) (peer Peer, isNew bool) {
 	now := time.Now()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, known := r.peers[beacon.ID]; !known && len(r.peers) >= MaxPeers {
-		return
+	// An address identifies a peer; the node id does not. The id is random per
+	// process, so a peer that restarts reappears with a NEW id at the SAME
+	// address. Drop any other entry for that address: otherwise the stale one
+	// lingers until PeerTTL and the sender delivers every item twice to one
+	// host (and a restart in a full table would be refused as a "new" peer).
+	replaced := false
+	for id, p := range r.peers {
+		if p.Addr == beacon.Addr && id != beacon.ID {
+			delete(r.peers, id)
+			replaced = true
+		}
 	}
 
-	r.peers[beacon.ID] = Peer{
-		ID:       beacon.ID,
-		Addr:     beacon.Addr,
-		LastSeen: now,
+	existing, known := r.peers[beacon.ID]
+	if !known && !replaced && len(r.peers) >= MaxPeers {
+		return Peer{}, false
 	}
+
+	peer = Peer{ID: beacon.ID, Addr: beacon.Addr, LastSeen: now}
+	r.peers[beacon.ID] = peer
+
+	// New if we have not seen this id at this address; a changed address for a
+	// known id counts too.
+	isNew = replaced || !known || existing.Addr != beacon.Addr
+	return peer, isNew
 }
 
 func (r *Registry) sweepLoop(ctx context.Context) {

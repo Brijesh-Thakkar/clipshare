@@ -27,7 +27,7 @@ func TestNoSensitiveValuesReachLogCalls(t *testing.T) {
 	}
 
 	isLogCall := func(c *ast.CallExpr) bool {
-		if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "fatalf" {
+		if id, ok := c.Fun.(*ast.Ident); ok && (id.Name == "fatalf" || id.Name == "fatalConfig") {
 			return true
 		}
 		sel, ok := c.Fun.(*ast.SelectorExpr)

@@ -129,6 +129,128 @@ Once launched, copy text on Device A and it is decrypted and applied to Device B
 
 ---
 
+## Running as a service (systemd, Linux)
+
+ClipShare ships a **user** service, not a system one: clipboard access goes through
+`xclip`, which needs your logged-in graphical session (`DISPLAY`, `XAUTHORITY`). A
+system-wide service has none of that and could not reach the clipboard. The service
+starts with your graphical session and stops when it ends. Requires systemd 250 or newer.
+
+### Install
+
+```bash
+CGO_ENABLED=0 go build -o bin/clipshare ./cmd/clipshare
+./deployments/systemd/install.sh install --generate-password
+```
+
+Run it as your normal user, not with `sudo`. It installs `~/.local/bin/clipshare` and
+`~/.config/systemd/user/clipshare.service`, enables and starts the service, and refuses to
+continue unless the password file `~/.config/clipshare/password` exists with mode 0600.
+
+- `--generate-password` creates a random password there. **Every device must use the
+  same password**: copy that file to your other devices over a channel you trust (for
+  example `scp`) and keep it mode 0600. The installer never prints it and never
+  overwrites an existing one, so re-running it to upgrade is safe.
+- To use your own password instead, create the file first:
+  `umask 077; head -c 24 /dev/urandom | base64 > ~/.config/clipshare/password`.
+- Optional settings go in `~/.config/clipshare/config.yaml` (see Configuration). The
+  password can never be put there.
+
+The password reaches the daemon as a systemd *credential* (`LoadCredential=`): systemd
+reads your file and gives the service its own private 0400 copy, so the password never
+appears in `ps`, in `/proc/<pid>/environ`, in `systemctl show`, or in the unit file.
+Note that systemd, not ClipShare, reads your file: its permissions are checked when you
+install, so keep it 0600 afterwards.
+
+Day to day:
+
+```bash
+systemctl --user status clipshare
+systemctl --user restart clipshare
+journalctl --user -u clipshare -f             # live log
+journalctl --user -u clipshare -p warning     # only warnings and errors
+```
+
+At the default `info` level the log is quiet (rejected messages, send failures, start and
+stop). For per-message detail set `log_level: debug` in the config file. Logs record
+sizes, peer addresses and reasons, never clipboard contents or the password.
+
+### Uninstall
+
+```bash
+./deployments/systemd/install.sh uninstall           # keeps your password and config
+./deployments/systemd/install.sh uninstall --purge   # also deletes them
+```
+
+### Desktops other than GNOME
+
+The service needs `DISPLAY` (and normally `XAUTHORITY`) in the systemd *user* environment.
+GNOME imports them at login; others may not. If the service exits at once with
+"DISPLAY is not set", run this once inside your graphical session, and add it to your
+session's startup so it happens on every login:
+
+```bash
+systemctl --user import-environment DISPLAY XAUTHORITY WAYLAND_DISPLAY
+systemctl --user restart clipshare
+```
+
+### Failure behaviour
+
+- The service restarts after a crash or kill (`Restart=on-failure`, 5 s delay, at most 5
+  starts per minute).
+- It does **not** restart-loop on problems only you can fix: a bad flag or config file, an
+  unusable password, a missing `DISPLAY` or `xclip` (exit status 78), or a missing or
+  unreadable password file (systemd status 243). It stays `failed`; read the reason with
+  `journalctl --user -u clipshare -e`.
+
+### Hardening, and what is actually enforced
+
+The unit sets `NoNewPrivileges`, `MemoryDenyWriteExecute`, `RestrictAddressFamilies`,
+`RestrictNamespaces`, `RestrictSUIDSGID`, `RestrictRealtime`, `LockPersonality`,
+`SystemCallArchitectures`, `ProtectSystem=strict`, `ProtectHome=read-only` and others, and
+disables core dumps. Honest caveats, all verified by `deployments/systemd/systemd-test.sh`:
+
+- The first group is enforced through the kernel (seccomp / no-new-privileges) and works
+  everywhere. Clipboard sync was tested in both directions with all of it on.
+- `ProtectSystem`, `ProtectHome` and similar need a mount namespace. A *user* service
+  manager can only create one where unprivileged user namespaces are allowed. Where they
+  are restricted (for example Ubuntu 24.04 and later, via AppArmor) systemd **accepts
+  these settings and silently ignores them**. The test detects this and says so.
+- `ProtectKernelModules`, `ProtectKernelLogs`, `ProtectClock` and a capability bounding set
+  are intentionally absent: a user manager cannot apply them (the service would fail with
+  status 218), and an unprivileged process has no such capabilities anyway.
+- `PrivateTmp` is intentionally off because it can hide the X server's socket on Xorg
+  setups.
+- If the service ever fails with status 226/NAMESPACE, create a drop-in with
+  `systemctl --user edit clipshare` containing `[Service]`, `ProtectSystem=no`,
+  `ProtectHome=no`.
+
+### Manual test checklist
+
+The parts that need a real login session cannot be automated safely. After installing:
+
+1. **Start/stop/restart:** `systemctl --user stop clipshare` then `start`, then `restart`;
+   `is-active` should report `inactive` then `active` each time.
+2. **Crash recovery:** `systemctl --user kill -s KILL clipshare`; within about 5 seconds
+   `systemctl --user status clipshare` shows a new main PID and `active (running)`.
+3. **Logout/login persistence:** confirm `systemctl --user is-enabled clipshare` says
+   `enabled`, log out and back in, then check `is-active` says `active` without you doing
+   anything. The service is tied to the graphical session, so it is expected to stop when you
+   log out, even with lingering enabled.
+4. **Reboot:** the same check after a reboot and login.
+5. **Journal sanity:** `journalctl --user -u clipshare -n 30` shows lines such as
+   `level=INFO msg="clipshare listening on ..."` with the identifier `clipshare`; the
+   `-p warning` filter is empty during normal operation. Copy a distinctive string, wait a
+   few seconds, and run `journalctl --user -u clipshare | grep -c "<your string>"`: it must
+   be `0`, even with `log_level: debug`.
+6. **Bad configuration is not looped:** put `nonsense: 1` in the config file, restart, and
+   confirm the service goes to `failed` and stays there (`NRestarts=0`) with the reason in
+   the journal. Fix the file and `restart`.
+7. **Two real machines:** the service test uses loopback only. Run `scripts/lan-test.sh`
+   on two real machines before relying on it.
+
+---
+
 ## Configuration
 
 Settings are resolved in this order, later layers overriding earlier ones:
@@ -214,6 +336,14 @@ sudo ./scripts/netns-test.sh cleanup                       # only after a killed
 This is **not** a substitute for testing on two real machines (it cannot cover
 Wi-Fi isolation, routers, firewalls or NAT). For that use `scripts/lan-test.sh`.
 
+### systemd service test
+
+`./deployments/systemd/systemd-test.sh` runs the shipped unit under your real systemd user
+manager against a private Xvfb display (your real clipboard is never touched) and checks
+sync in both directions, the sandbox, secret handling, journal output, restart behaviour and
+cleanup. It needs `Xvfb`, `xclip` and `bubblewrap` (optional), and uses loopback ports
+29090 and 29999. It is not run in CI.
+
 ### Fuzzing
 
 ```bash
@@ -238,6 +368,7 @@ clipshare/
 │       └── go.yml             # GitHub Actions CI pipeline
 ├── cmd/
 │   └── clipshare/             # Daemon entry point (main.go)
+├── deployments/systemd/        # user service unit, install.sh, systemd-test.sh
 ├── docs/                       # DECISIONS.md (engineering log), THREAT_MODEL.md
 ├── pkg/
 │   ├── clipboard/             # OS clipboard abstractions (X11 via xclip, text only)

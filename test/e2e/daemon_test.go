@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -119,7 +120,7 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 		// debug is the most verbose level: if nothing leaks here, nothing leaks.
 		"-log-level", "debug",
 	)
-	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "FAKE_CLIP_FILE="+clipFile)
+	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "DISPLAY=:fake", "FAKE_CLIP_FILE="+clipFile)
 	cmd.Stdout, cmd.Stderr = logs, logs
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -279,6 +280,19 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	}
 }
 
+// fakeXclipEnv returns an environment in which the daemon's prerequisites are
+// satisfied without a real X server: DISPLAY is set and PATH starts with a
+// directory holding a do-nothing xclip. Extra KEY=VALUE pairs are appended.
+func fakeXclipEnv(t *testing.T, extra ...string) []string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "xclip"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "DISPLAY=:fake")
+	return append(env, extra...)
+}
+
 func buildDaemon(t *testing.T, dir string) string {
 	t.Helper()
 	bin := filepath.Join(dir, "clipshare")
@@ -299,13 +313,116 @@ func TestFatalStartupErrorsAreVisibleAtEveryLogLevel(t *testing.T) {
 
 	for _, level := range []string{"debug", "info", "warn", "error"} {
 		cmd := exec.Command(bin, "-log-level", level) // no password source
-		cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "XDG_CONFIG_HOME=")
+		cmd.Env = fakeXclipEnv(t, "HOME="+t.TempDir(), "XDG_CONFIG_HOME=")
 		out, err := cmd.CombinedOutput()
 		if err == nil {
 			t.Fatalf("level %s: daemon started without a password", level)
 		}
+		// Configuration errors exit 78 (EX_CONFIG) so a service manager can
+		// refuse to restart-loop on something only a human can fix.
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 78 {
+			t.Errorf("level %s: exit status = %v, want 78 (EX_CONFIG)", level, err)
+		}
 		if !strings.Contains(string(out), "password is required") {
 			t.Errorf("level %s: fatal error not shown; output %q", level, out)
+		}
+	}
+}
+
+// Runtime failures (here: the TCP port is already taken) must NOT use the
+// config exit status: they can be transient, so the service manager should be
+// allowed to restart the daemon.
+func TestRuntimeStartupFailureIsRetryable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+
+	pw := filepath.Join(dir, "pw")
+	if err := os.WriteFile(pw, []byte("some-password\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	taken := l.Addr().String()
+
+	cmd := exec.Command(bin, "-listen", taken, "-password-file", pw)
+	cmd.Env = fakeXclipEnv(t, "HOME="+t.TempDir(), "XDG_CONFIG_HOME=")
+	out, err := cmd.CombinedOutput()
+
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		t.Fatalf("daemon should have failed to start, got err=%v output=%s", err, out)
+	}
+	if ee.ExitCode() != 1 {
+		t.Fatalf("exit status = %d, want 1 (retryable runtime failure)", ee.ExitCode())
+	}
+	if !strings.Contains(string(out), "failed to start TCP server") {
+		t.Fatalf("reason not shown: %s", out)
+	}
+}
+
+// Under systemd (JOURNAL_STREAM set) every line must carry a syslog priority
+// prefix and no timestamp, so journalctl can filter by level.
+func TestDaemonLogsCarryJournaldPriorities(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	bin := buildDaemon(t, t.TempDir())
+
+	cmd := exec.Command(bin) // no password: fails with an ERROR line
+	cmd.Env = fakeXclipEnv(t, "JOURNAL_STREAM=8:12345", "HOME="+t.TempDir(), "XDG_CONFIG_HOME=")
+	out, _ := cmd.CombinedOutput()
+
+	line := strings.TrimSpace(string(out))
+	if !strings.HasPrefix(line, "<3>") {
+		t.Fatalf("error line lacks the <3> (err) priority prefix: %q", line)
+	}
+	if strings.Contains(line, "time=") {
+		t.Fatalf("journald adds timestamps itself: %q", line)
+	}
+	if !strings.Contains(line, "password is required") {
+		t.Fatalf("message missing: %q", line)
+	}
+}
+
+// Without a display the daemon must refuse to start with a clear, non-retryable
+// error instead of starting and silently failing every clipboard poll.
+func TestMissingDisplayOrXclipIsAConfigError(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+	pw := filepath.Join(dir, "pw")
+	if err := os.WriteFile(pw, []byte("some-password\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string]struct {
+		env  []string
+		want string
+	}{
+		"no DISPLAY": {[]string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir()}, "import-environment"},
+		"no xclip":   {[]string{"PATH=/nonexistent", "DISPLAY=:0", "HOME=" + t.TempDir()}, "xclip was not found"},
+	}
+	for name, tc := range cases {
+		cmd := exec.Command(bin, "-password-file", pw)
+		cmd.Env = tc.env
+		out, err := cmd.CombinedOutput()
+
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 78 {
+			t.Errorf("%s: exit = %v, want 78", name, err)
+		}
+		if !strings.Contains(string(out), tc.want) {
+			t.Errorf("%s: output %q lacks %q", name, out, tc.want)
 		}
 	}
 }

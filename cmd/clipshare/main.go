@@ -8,6 +8,7 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
 	"sync"
 	"syscall"
@@ -28,16 +29,21 @@ func main() {
 		if isHelp(err) {
 			os.Exit(0)
 		}
+		// Exit status 78 (see fatalConfig) tells a supervisor not to retry.
 		// flag already printed its own message for parse errors.
-		fatalf("clipshare: %v", err)
+		fatalConfig("clipshare: %v", err)
 	}
 
 	cfg := opts.cfg
-	setupLogging(cfg.LogLevel, os.Stderr)
+	setupLogging(cfg.LogLevel, os.Stderr, underJournald(os.Getenv))
+
+	if err := checkClipboardPrereqs(os.Getenv, exec.LookPath); err != nil {
+		fatalConfig("%v", err)
+	}
 
 	pw, err := resolvePassword(opts.password, opts.passwordFile, secret.NewLoader(), os.Stderr)
 	if err != nil {
-		fatalf("%v", err)
+		fatalConfig("%v", err)
 	}
 
 	// Derive keys ONCE. Argon2id is deliberately expensive (tens of ms,

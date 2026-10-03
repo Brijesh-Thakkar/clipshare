@@ -56,3 +56,37 @@ jobs:
 
       - name: Build macOS (arm64)
         run: GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/clipshare
+
+  netns-integration:
+    name: Network-namespace integration (two daemons, separate IPs)
+    runs-on: ubuntu-latest
+    # NON-BLOCKING until it has gone green once on a real runner: this job was
+    # written and verified locally (in a privileged container), but GitHub's
+    # runner kernel/sudo behaviour could not be checked from there. After the
+    # first green run, delete the next line so a failure blocks merges.
+    continue-on-error: true
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the negative control builds the pre-fix commit from history
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build daemon (CGO-free) and the pre-fix control binary
+        run: |
+          CGO_ENABLED=0 go build -o bin/clipshare ./cmd/clipshare
+          rm -rf /tmp/old-src && mkdir /tmp/old-src
+          git archive "$(git rev-parse d19e27f^)" | tar -x -C /tmp/old-src
+          (cd /tmp/old-src && CGO_ENABLED=0 GOFLAGS=-mod=mod go build -o "$GITHUB_WORKSPACE/bin/clipshare-old" ./cmd/clipshare)
+
+      - name: Run netns harness (needs root for network namespaces)
+        run: sudo env "OLD_BIN=$GITHUB_WORKSPACE/bin/clipshare-old" ./scripts/netns-test.sh --negative-control
+
+      - name: Remove any leftover namespaces
+        if: always()
+        run: sudo ./scripts/netns-test.sh cleanup

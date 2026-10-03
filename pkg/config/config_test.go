@@ -41,7 +41,9 @@ func TestDefaultConfig(t *testing.T) {
 		{
 			name: "maximum payload size",
 			got:  cfg.MaxPayloadSize,
-			want: int64(1024 * 1024),
+			// Was 1 MiB, which no code path ever enforced. The effective limit
+			// has always been the 10 MiB wire ceiling; the default now says so.
+			want: MaxPayloadSize,
 		},
 		{
 			name: "log level",

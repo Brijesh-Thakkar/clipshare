@@ -6,17 +6,25 @@ ClipShare is pre-1.0. Only the latest commit on `main` is supported.
 
 ## Reporting a vulnerability
 
-**Please do not open a public issue for security problems.**
+**Please do not post vulnerability details in a public issue, pull request or discussion.**
 
-Report privately through GitHub's private vulnerability reporting:
-<https://github.com/Brijesh-Thakkar/clipshare/security/advisories/new>
-(repository **Security** tab → **Report a vulnerability**).
+The preferred channel is GitHub private vulnerability reporting: on the repository
+page, open the **Security** tab and choose **Report a vulnerability**, if that button
+is shown. **This feature is not confirmed to be enabled yet.** If you do not see the
+button, use the fallback below instead.
 
-<!-- MAINTAINER TODO: confirm private vulnerability reporting is enabled in
-     the repository settings (Settings → Code security), or replace the link
-     above with a monitored contact address. -->
+**Fallback (works today):** open a public issue titled `Security contact request` that
+contains **no technical details at all** (just that you have a security report). The
+maintainer will reply there to arrange a private channel, and you can then send the
+details privately.
 
-Please include:
+<!-- MAINTAINER TODO: once private vulnerability reporting is enabled in the repo settings
+     (Settings -> Code security -> Private vulnerability reporting), delete the
+     "not confirmed to be enabled yet" sentence and the Fallback paragraph above, and
+     optionally link https://github.com/Brijesh-Thakkar/clipshare/security/advisories/new
+     directly. Tracked in docs/DECISIONS.md ("Owner action items"). -->
+
+Please include in the private report:
 
 - what you found and its impact,
 - steps or a proof of concept to reproduce (a failing Go test is ideal),
@@ -26,9 +34,10 @@ Do **not** include real clipboard contents or real passwords in reports.
 
 ## What to expect
 
-This is a small personal project maintained on a best-effort basis. You can
-expect an acknowledgement within about a week and a fix or a clear decision
-within about 90 days, and credit in the fix commit if you want it.
+This is a small personal project maintained on a best-effort basis, with no
+formal response-time guarantee. The goal is to acknowledge a report within about
+a week and to reach a fix or a clear decision within about 90 days; you will be
+credited in the fix commit if you want it.
 
 ## Scope
 

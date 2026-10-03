@@ -5,8 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"flag"
 	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"sync"
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/config"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/secret"
@@ -22,62 +23,28 @@ import (
 )
 
 func main() {
-	listenAddr := flag.String(
-		"listen",
-		"",
-		"address to listen on (e.g. :9090 or 127.0.0.1:9090)",
-	)
-
-	bcastAddr := flag.String(
-		"bcast",
-		"255.255.255.255:9999",
-		"UDP broadcast address for peer discovery",
-	)
-
-	bcastListen := flag.String(
-		"bcast-listen",
-		":9999",
-		"UDP address to listen on for peer discovery",
-	)
-
-	password := flag.String(
-		"password",
-		"",
-		"DEPRECATED, insecure (visible in ps and shell history): use -password-file",
-	)
-
-	passwordFile := flag.String(
-		"password-file",
-		"",
-		"file containing the pre-shared password (must be mode 0600 and owned by you); \"-\" reads stdin",
-	)
-
-	pollInterval := flag.Duration(
-		"interval",
-		500*time.Millisecond,
-		"clipboard polling interval",
-	)
-
-	flag.Parse()
-
-	if *listenAddr == "" {
-		log.Fatal("-listen flag is required")
+	opts, err := parseOptions(os.Args[1:], os.Stderr)
+	if err != nil {
+		if isHelp(err) {
+			os.Exit(0)
+		}
+		// flag already printed its own message for parse errors.
+		fatalf("clipshare: %v", err)
 	}
 
-	pw, err := resolvePassword(*password, *passwordFile, secret.NewLoader(), os.Stderr)
+	cfg := opts.cfg
+	setupLogging(cfg.LogLevel, os.Stderr)
+
+	pw, err := resolvePassword(opts.password, opts.passwordFile, secret.NewLoader(), os.Stderr)
 	if err != nil {
-		log.Fatal(err)
+		fatalf("%v", err)
 	}
 
 	// Derive keys ONCE. Argon2id is deliberately expensive (tens of ms,
 	// 64 MiB) and must never run per message.
 	cph, err := clipcrypto.NewCipher(pw)
 	if err != nil {
-		log.Fatalf("failed to derive encryption key: %v", err)
-	}
-
-	if *pollInterval <= 0 {
-		log.Fatal("-interval must be greater than zero")
+		fatalf("failed to derive encryption key: %v", err)
 	}
 
 	// Create a context that is cancelled when the process receives
@@ -101,7 +68,7 @@ func main() {
 	nodeIDBytes := make([]byte, 8)
 
 	if _, err := rand.Read(nodeIDBytes); err != nil {
-		log.Fatalf("failed to generate node ID: %v", err)
+		fatalf("failed to generate node ID: %v", err)
 	}
 
 	nodeID := hex.EncodeToString(nodeIDBytes)
@@ -117,21 +84,24 @@ func main() {
 	// Initialize the synchronization engine.
 	engine := syncengine.NewEngine(
 		board,
-		*pollInterval,
+		cfg.PollInterval,
 	)
 
 	// Initialize and bind the TCP server FIRST.
 	//
 	// Discovery needs to advertise this address so that other peers
 	// know where to send clipboard data.
-	server := transport.NewServer(*listenAddr)
+	server := transport.NewServer(cfg.ListenAddr)
 
 	limits := transport.DefaultLimits()
 	limits.OnReject = newRejectLogger(5 * time.Second)
+	// The receiver accepts frames up to the configured content size plus
+	// room for the frame header and encryption envelope.
+	limits.MaxPayload = uint32(cfg.MaxPayloadSize + config.WireHeadroom)
 	server.SetLimits(limits)
 
 	if err := server.Listen(); err != nil {
-		log.Fatalf("failed to start TCP server: %v", err)
+		fatalf("failed to start TCP server: %v", err)
 	}
 
 	log.Printf("clipshare listening on %s", server.Addr())
@@ -142,26 +112,26 @@ func main() {
 	// itself listens for UDP discovery traffic on bcastListen.
 	registry := discovery.NewRegistry(
 		nodeID,
-		*listenAddr,
-		*bcastListen,
-		*bcastAddr,
+		server.Addr().String(),
+		cfg.BcastListen,
+		cfg.BcastAddr,
 	)
 
 	// Only holders of the password can announce themselves as peers.
 	registry.SetAuthenticator(cph.BeaconAuth())
 
 	if err := registry.Start(ctx); err != nil {
-		log.Fatalf("failed to start peer discovery: %v", err)
+		fatalf("failed to start peer discovery: %v", err)
 	}
 
 	log.Printf(
 		"clipshare discovery listening on %s",
-		*bcastListen,
+		cfg.BcastListen,
 	)
 
 	log.Printf(
 		"clipshare discovery broadcast: %s",
-		*bcastAddr,
+		cfg.BcastAddr,
 	)
 
 	// Report errors from background components.
@@ -170,10 +140,7 @@ func main() {
 	// Start the TCP server.
 	go func() {
 		err := server.Serve(ctx, func(item clipboard.Item) {
-			log.Printf(
-				"Received encrypted clipboard item (%d bytes)",
-				len(item.Data),
-			)
+			slog.Debug("received encrypted clipboard item", "bytes", len(item.Data))
 
 			// Decrypt and authenticate the received payload before
 			// passing it to the clipboard synchronization engine.
@@ -182,25 +149,16 @@ func main() {
 				// The error is one of the crypto package's sentinel
 				// errors (bad password/corrupt, unsupported version,
 				// replay, stale timestamp); none contains payload bytes.
-				log.Printf(
-					"rejected incoming clipboard message: %v",
-					err,
-				)
+				slog.Warn("rejected incoming clipboard message", "reason", err)
 				return
 			}
 
 			item.Data = decryptedData
 
-			log.Printf(
-				"Decrypted clipboard item (%d bytes)",
-				len(item.Data),
-			)
+			slog.Debug("decrypted clipboard item", "bytes", len(item.Data))
 
 			if err := engine.OnRemoteItem(ctx, item); err != nil {
-				log.Printf(
-					"failed to apply remote clipboard item: %v",
-					err,
-				)
+				slog.Warn("failed to apply remote clipboard item", "err", err)
 			}
 		})
 
@@ -219,22 +177,24 @@ func main() {
 			// Encrypt the clipboard payload exactly once before the
 			// fan-out begins. Every peer receives the same authenticated
 			// ciphertext.
+			if int64(len(item.Data)) > cfg.MaxPayloadSize {
+				slog.Warn(
+					"clipboard item exceeds max-payload-size; not sending",
+					"bytes", len(item.Data),
+					"max", cfg.MaxPayloadSize,
+				)
+				return
+			}
+
 			encryptedData, err := cph.Encrypt(item.Data, senderID, string(item.Format))
 			if err != nil {
-				log.Printf(
-					"failed to encrypt clipboard item: %v",
-					err,
-				)
+				slog.Error("failed to encrypt clipboard item", "err", err)
 				return
 			}
 
 			item.Data = encryptedData
 
-			log.Printf(
-				"Sending encrypted clipboard item (%d bytes) to %d peer(s)",
-				len(item.Data),
-				len(peers),
-			)
+			slog.Debug("sending encrypted clipboard item", "bytes", len(item.Data), "peers", len(peers))
 
 			var wg sync.WaitGroup
 
@@ -257,22 +217,13 @@ func main() {
 						// Log the failure instead of terminating the
 						// clipboard watcher.
 						if ctx.Err() == nil {
-							log.Printf(
-								"failed to send clipboard to %s: %v",
-								peer.Addr,
-								err,
-							)
+							slog.Warn("failed to send clipboard", "peer", peer.Addr, "err", err)
 						}
 
 						return
 					}
 
-					log.Printf(
-						"Sent encrypted clipboard item (%d bytes) to %s in %v",
-						len(item.Data),
-						peer.Addr,
-						time.Since(start),
-					)
+					slog.Debug("sent encrypted clipboard item", "bytes", len(item.Data), "peer", peer.Addr, "took", time.Since(start))
 				}()
 			}
 

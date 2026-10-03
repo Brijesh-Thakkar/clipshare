@@ -1,13 +1,19 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 	"gopkg.in/yaml.v3"
 )
 
@@ -16,7 +22,17 @@ const (
 	MaxPollInterval = 1 * time.Hour
 
 	MinPayloadSize int64 = 1
-	MaxPayloadSize int64 = 64 * 1024 * 1024 // 64 MiB
+
+	// WireHeadroom is reserved on top of the clipboard content for the
+	// frame header and the encryption envelope (about 46 bytes today), with
+	// slack for the header to grow in M3.
+	WireHeadroom int64 = 4096
+
+	// MaxPayloadSize is the largest configurable clipboard content size.
+	// It is bounded by the wire protocol's frame ceiling, so a maximum-size
+	// clipboard item still fits in one frame after encryption. Larger values
+	// would be accepted by validation but could never be sent.
+	MaxPayloadSize int64 = protocol.MaxPayloadSize - WireHeadroom
 )
 
 // Config holds all non-secret runtime configuration parameters for ClipShare.
@@ -51,11 +67,14 @@ type CLIFlags struct {
 // DefaultConfig returns a Config populated with secure, sensible defaults.
 func DefaultConfig() Config {
 	return Config{
-		ListenAddr:     ":9090",
-		BcastAddr:      "255.255.255.255:9999",
-		BcastListen:    ":9999",
-		PollInterval:   500 * time.Millisecond,
-		MaxPayloadSize: 1024 * 1024,
+		ListenAddr:   ":9090",
+		BcastAddr:    "255.255.255.255:9999",
+		BcastListen:  ":9999",
+		PollInterval: 500 * time.Millisecond,
+		// Matches the effective limit of earlier versions (the 10 MiB wire
+		// ceiling less headroom), so upgrading does not silently start
+		// dropping clipboard items that used to sync.
+		MaxPayloadSize: MaxPayloadSize,
 		LogLevel:       "info",
 	}
 }
@@ -75,39 +94,23 @@ func Load(flags CLIFlags) (*Config, error) {
 	configPath, explicitlyConfigured := resolveConfigPath(flags.ConfigPath)
 
 	if configPath != "" {
-		data, err := os.ReadFile(configPath)
+		data, err := readConfigFile(configPath)
 
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				if explicitlyConfigured {
-					return nil, fmt.Errorf(
-						"configured file %q not found",
-						configPath,
-					)
-				}
-			} else {
-				return nil, fmt.Errorf(
-					"failed to read config file %q: %w",
-					configPath,
-					err,
-				)
+		switch {
+		case err == nil:
+			if err := decodeConfig(data, &cfg); err != nil {
+				return nil, fmt.Errorf("config file %q: %w", configPath, err)
 			}
-		} else {
-			decoder := yaml.NewDecoder(
-				strings.NewReader(string(data)),
-			)
 
-			// Reject unknown YAML fields so configuration typos
-			// fail loudly instead of being silently ignored.
-			decoder.KnownFields(true)
-
-			if err := decoder.Decode(&cfg); err != nil {
-				return nil, fmt.Errorf(
-					"failed to parse config file %q: %w",
-					configPath,
-					err,
-				)
+		case errors.Is(err, os.ErrNotExist):
+			// A missing DEFAULT file is a normal path (run on defaults);
+			// a missing file the user explicitly asked for is an error.
+			if explicitlyConfigured {
+				return nil, fmt.Errorf("configured file %q not found", configPath)
 			}
+
+		default:
+			return nil, fmt.Errorf("config file %q: %w", configPath, err)
 		}
 	}
 
@@ -131,13 +134,22 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		return errors.New("listen_addr is required")
 	}
+	if err := validateListenAddr(c.ListenAddr); err != nil {
+		return err
+	}
 
 	if strings.TrimSpace(c.BcastAddr) == "" {
 		return errors.New("bcast_addr is required")
 	}
+	if err := validateIPv4Addr("bcast_addr", c.BcastAddr, false); err != nil {
+		return err
+	}
 
 	if strings.TrimSpace(c.BcastListen) == "" {
 		return errors.New("bcast_listen is required")
+	}
+	if err := validateIPv4Addr("bcast_listen", c.BcastListen, true); err != nil {
+		return err
 	}
 
 	if c.PollInterval < MinPollInterval {
@@ -163,7 +175,7 @@ func (c *Config) Validate() error {
 
 	if c.MaxPayloadSize > MaxPayloadSize {
 		return fmt.Errorf(
-			"max_payload_size must not exceed %d bytes (64 MiB)",
+			"max_payload_size must not exceed %d bytes (the wire protocol's 10 MiB frame limit less headroom)",
 			MaxPayloadSize,
 		)
 	}
@@ -184,9 +196,17 @@ func (c *Config) Validate() error {
 	}
 }
 
+// resolveConfigPath returns the config file to read and whether the user
+// asked for it explicitly. Default location, per the XDG Base Directory
+// spec: $XDG_CONFIG_HOME/clipshare/config.yaml when XDG_CONFIG_HOME is set
+// to an absolute path, otherwise ~/.config/clipshare/config.yaml.
 func resolveConfigPath(path *string) (string, bool) {
 	if path != nil && *path != "" {
 		return *path, true
+	}
+
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(xdg) {
+		return filepath.Join(xdg, "clipshare", "config.yaml"), false
 	}
 
 	homeDir, err := os.UserHomeDir()
@@ -194,12 +214,7 @@ func resolveConfigPath(path *string) (string, bool) {
 		return "", false
 	}
 
-	return filepath.Join(
-		homeDir,
-		".config",
-		"clipshare",
-		"config.yaml",
-	), false
+	return filepath.Join(homeDir, ".config", "clipshare", "config.yaml"), false
 }
 
 func applyCLIOverrides(cfg *Config, flags CLIFlags) {
@@ -234,4 +249,146 @@ func isProvided(flags CLIFlags, name string) bool {
 	}
 
 	return flags.Provided[name]
+}
+
+// maxConfigSize bounds how much of a config file is read.
+const maxConfigSize = 64 * 1024
+
+// forbiddenKeys must never appear in the YAML file: the shared secret is
+// supplied only through -password-file, so it cannot end up in a file that
+// people commit, back up or share.
+var forbiddenKeys = map[string]bool{
+	"password": true, "passphrase": true, "secret": true, "key": true, "psk": true,
+}
+
+// readConfigFile opens path and returns its bytes. The checks run on the
+// opened descriptor so the file checked is the file read.
+func readConfigFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	// The file holds no secrets, but whoever can write it controls what we
+	// listen on and where we announce ourselves. Group-writable is tolerated
+	// (0664 is the default on several distributions); world-writable is not.
+	if info.Mode().Perm()&0o002 != 0 {
+		return nil, fmt.Errorf(
+			"mode %04o is world-writable; anyone could change the settings (run: chmod o-w %s)",
+			info.Mode().Perm(), path,
+		)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxConfigSize {
+		return nil, fmt.Errorf("larger than %d bytes", maxConfigSize)
+	}
+	return data, nil
+}
+
+// decodeConfig decodes exactly one YAML mapping into cfg.
+//
+// Unknown keys are an ERROR, not ignored: a typo such as `bcast_adr` would
+// otherwise silently leave a security-relevant setting at its default.
+// Inline secrets are rejected with an explanation.
+func decodeConfig(data []byte, cfg *Config) error {
+	probe := yaml.NewDecoder(bytes.NewReader(data))
+
+	var root yaml.Node
+	if err := probe.Decode(&root); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil // empty or comment-only file: run on defaults
+		}
+		return fmt.Errorf("invalid YAML: %w", err)
+	}
+
+	var extra yaml.Node
+	if err := probe.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("must contain a single YAML document")
+	}
+
+	if root.Kind == yaml.DocumentNode && len(root.Content) == 1 {
+		body := root.Content[0]
+
+		if body.Kind == yaml.ScalarNode && body.Tag == "!!null" {
+			return nil // "---" alone
+		}
+		if body.Kind != yaml.MappingNode {
+			return errors.New("top level must be a mapping of settings")
+		}
+
+		for i := 0; i+1 < len(body.Content); i += 2 {
+			if k := strings.ToLower(body.Content[i].Value); forbiddenKeys[k] {
+				return fmt.Errorf(
+					"key %q is not allowed: the shared password must never be stored in the config file; use the -password-file flag",
+					body.Content[i].Value,
+				)
+			}
+		}
+	}
+
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	// Reject unknown fields so configuration typos fail loudly.
+	decoder.KnownFields(true)
+
+	if err := decoder.Decode(cfg); err != nil {
+		return fmt.Errorf("invalid settings: %w", err)
+	}
+	return nil
+}
+
+// splitHostPort validates "host:port" and returns the host. The port must be
+// a number in 1..65535 (0 would make an unreachable advertised address).
+func splitHostPort(field, addr string) (string, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("%s %q: must be host:port (%v)", field, addr, err)
+	}
+
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return "", fmt.Errorf("%s %q: port must be a number from 1 to 65535", field, addr)
+	}
+
+	return host, nil
+}
+
+var hostnameRE = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
+
+func validateListenAddr(addr string) error {
+	host, err := splitHostPort("listen_addr", addr)
+	if err != nil {
+		return err
+	}
+	if host != "" && net.ParseIP(host) == nil && !hostnameRE.MatchString(host) {
+		return fmt.Errorf("listen_addr %q: %q is not an IP address or hostname", addr, host)
+	}
+	return nil
+}
+
+// validateIPv4Addr is for the UDP discovery sockets, which are IPv4-only
+// ("udp4"). allowEmptyHost permits ":9999" (all interfaces).
+func validateIPv4Addr(field, addr string, allowEmptyHost bool) error {
+	host, err := splitHostPort(field, addr)
+	if err != nil {
+		return err
+	}
+	if host == "" && allowEmptyHost {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip == nil || ip.To4() == nil {
+		return fmt.Errorf("%s %q: host must be an IPv4 address", field, addr)
+	}
+	return nil
 }

@@ -419,6 +419,270 @@ is not counted toward that package). `go build`, `go vet`, gofmt, and
 
 ---
 
+## 2026-10-01 — M1.5-config step 1: the three-way audit (before any change)
+
+Read from `cmd/clipshare/main.go`, `pkg/config/config.go` and `README.md` at
+commit `42fc9d4`.
+
+| setting | main.go flag (default) | pkg/config field / YAML key (default) | README claims (flag default / YAML key) |
+|---|---|---|---|
+| TCP listen | `-listen` (**"" = required**) | `ListenAddr` / `listen_addr` (`:9090`) | `-listen` `:9090` / `listen` |
+| broadcast dest | `-bcast` (`255.255.255.255:9999`) | `BcastAddr` / `bcast_addr` (`255.255.255.255:9999`) | `255.255.255.255:9091` / `bcast` |
+| discovery listen | `-bcast-listen` (`:9999`) | `BcastListen` / `bcast_listen` (`:9999`) | `:9091` / `bcast_listen` |
+| poll interval | `-interval` (500ms) | `PollInterval` / `poll_interval` (500ms) | `250ms` / `interval` |
+| max payload | **none** | `MaxPayloadSize` / `max_payload_size` (**1 MiB**, max 64 MiB) | `-max-payload-size` **10 MiB** / `max_payload_size` |
+| log level | **none** (std `log`, no levels) | `LogLevel` / `log_level` (`info`) | `-log-level` `info` / `log_level` |
+| config file | **none** | `resolveConfigPath` (`~/.config/clipshare/config.yaml`, no XDG) | `-config` |
+| password | `-password` (deprecated), `-password-file` | **deliberately absent** | `-password` "required" |
+
+Other facts: `pkg/config.Load` is fully tested (93% coverage) but never called;
+it already has the right "was this flag set" design (`CLIFlags.Provided`). It
+rejects unknown YAML keys; treats an empty file as a parse error (EOF);
+validates only non-emptiness of addresses (no port/host parsing). The real wire
+ceiling is `protocol.MaxPayloadSize` = 10 MiB regardless of any setting, so the
+config's 64 MiB bound and the unused field are both misleading today. Wire
+facts the README gets right: none of the defaults above except `-listen`/log.
+**Observed gaps:** (1) 3 flags + a config file exist only in docs/config pkg;
+(2) the README's YAML keys (`listen`, `bcast`, `interval`) match neither code
+path; (3) README ports (9091) and interval (250ms) are wrong for both main and
+config; (4) max payload default disagrees three ways (none/1 MiB/10 MiB).
+
+---
+
+## 2026-10-01 — M1.5-config: wiring pkg/config and reconciling the flag set
+
+**Precedence.** `defaults < YAML < explicitly passed flags`. "Explicitly passed" is
+computed with `flag.FlagSet.Visit` (only flags present on the command line), not by
+comparing values to defaults. Why it matters: Go's flag package gives every flag a
+value even when unset, so comparing to zero/default would either let an unset flag
+clobber the YAML value or make `-interval 0s` indistinguishable from "not given".
+Tests cover both directions, including "a flag set to its own default still beats
+YAML" and "explicit zero values fail validation instead of being ignored", and were
+mutation-checked (treating every flag as set, or none, fails 10+ cases).
+
+**Which flags ship (decision per flag):**
+- `-config`: **ships.** The systemd unit (M2) needs a config path, and the package
+  already supports it. Default location: `$XDG_CONFIG_HOME/clipshare/config.yaml`
+  (absolute values only, per the XDG spec) else `~/.config/clipshare/config.yaml`.
+  Absent default file = run on defaults; absent *explicit* file = error.
+- `-max-payload-size`: **ships, and is now real.** It was a documented flag and a
+  config field that nothing read. It now (a) makes the sender skip items above it
+  with a warning and (b) sets the receiver's frame limit (`+4 KiB` headroom for
+  the header/envelope). Bounded by the 10 MiB wire ceiling less headroom, because a
+  larger value could never be sent. Default = that maximum, preserving what earlier
+  versions effectively did (one test pinned a never-enforced 1 MiB default; it was
+  changed in its own commit with the reason). Lower it to make a hostile or
+  careless peer less costly to us.
+- `-log-level`: **ships, and is now real.** Shipping a flag that changes nothing
+  would repeat the README's mistake. `log/slog` with a text handler is installed as
+  the process default; `slog.SetDefault` also redirects the standard `log` package at
+  INFO, so existing `log.Printf` lines keep working and are filtered together with the
+  new `slog.Debug/Warn/Error` calls. Per-message lines (received/decrypted/sent) moved
+  to debug; rejections and send failures are warn; default `info` is quiet for a
+  daemon that fires on every copy. This is also the groundwork for journald in M2.
+  The log-leak tripwire test now also covers `slog.*` calls, and the daemon process
+  test runs at `debug` (the most verbose level) to prove nothing leaks there either.
+- `-listen`: **no longer required**; defaults to `:9090`, which is what the README
+  and config package always documented. Relaxing a required flag cannot break an
+  existing command line. Note `:9090` binds all interfaces, exactly as passing it
+  explicitly always did.
+- `-bcast`, `-bcast-listen`, `-interval`: unchanged names and defaults (the code's
+  values `…:9999` and `500ms` win; the README's 9091/250ms were wrong).
+- `-password-file` / `-password`: unchanged, deliberately outside `config.Config`.
+- **Nothing was removed.** No flag people may be using was dropped; the only README
+  claims removed are ones that never worked (YAML keys `listen`, `bcast`,
+  `interval`; ports 9091).
+
+**YAML keys.** The package's keys win: `listen_addr`, `bcast_addr`, `bcast_listen`,
+`poll_interval`, `max_payload_size`, `log_level`. The README's keys never worked
+(config was unwired), so nobody can depend on them; aliases were not added.
+
+**Unknown YAML keys are an ERROR.** Alternative: ignore (forward-compatible).
+Rejected because a typo like `bcast_adr` would silently leave a security-relevant
+setting at its default, and there is no older/newer config-skew story yet to protect.
+**Inline secrets** (`password`, `passphrase`, `secret`, `key`, `psk`) are rejected
+with an error that points at `-password-file` and never echoes the value. There is
+deliberately no `password_file` YAML key either: keeping the secret source on the
+command line / unit file keeps the config file free of anything sensitive.
+
+**Validation = network-input rigor.** Ports 1–65535 (port 0 would advertise an
+unreachable address in beacons), UDP sockets IPv4-only (they are `udp4`), broadcast
+host must be an IP literal (no DNS at validation time), TCP listen host is IP or
+hostname, durations/size/levels bounded. Any failure returns *no* config
+(never a half-applied one) and the process exits at startup with the message.
+Empty / comment-only / `---` files mean defaults; multiple documents or a non-map
+root are errors; file ≤ 64 KiB.
+
+**File permissions.** Checked on the opened descriptor: regular file, and refuse
+**world**-writable (whoever can write it controls what we listen on and announce).
+Group-writable is tolerated because 0664 is the default on several distributions
+and a user-private group is harmless; blocking it would be a false-positive
+nuisance. No read-permission check is needed today because the file holds no
+secret, and the secret-key rejection is what keeps it that way — if a sensitive
+field is ever added, add a 0600/owner check at the same time.
+
+**Docs must track the code (process note).** This is the *second* README correction
+this session (first: false Argon2id/zero-trust claims). Both had the same root
+cause: documentation written from the design intent rather than from the code.
+Going forward: (1) any commit that changes a flag, a default, a config key, the wire
+format or a security property updates README and DECISIONS in the same commit or
+the very next one; (2) README claims are derived by reading the code or running
+`clipshare -h`, never from memory; (3) the `TestHelpIsNotAnError` test fails if a
+documented flag disappears from `-h`; M5 should extend that idea to a
+README-vs-flags check in CI.
+
+---
+
+## 2026-10-01 — M1.5-config: a bug my own change introduced, found by running it
+
+Routing the std `log` package through slog (for `-log-level`) made `log.Fatalf`
+messages INFO-level, so `-log-level warn|error` silently swallowed fatal startup
+errors. Found by running the real binary, not by the unit tests — a reminder that
+the process-level test (`test/e2e`) earns its keep. Fixed with `fatalf()` (logs at
+ERROR, never filtered) plus a test over all four levels that failed before the fix.
+Side effect to know: at `warn`/`error` the info lines "listening on…" and
+"clipshare stopped" are hidden by design.
+
+---
+
+## 2026-10-01 — LICENSE added (MIT, resolves an old README gap)
+
+The README claimed MIT and linked `LICENSE`, but no such file existed (listed
+in the M0 inventory, gap 8, and in Deferred findings). Without a license file
+the code is legally "all rights reserved" regardless of the badge, so nobody
+could lawfully reuse it. Added the standard MIT text, "Copyright (c) 2026
+Brijesh Thakkar", as instructed. The README link `[LICENSE](LICENSE)` is a
+relative link to a now-tracked file in the repo root, which GitHub resolves. The
+Deferred-findings bullet for this was removed as fixed; the inventory entry
+above is historical and left untouched (this log is append-only).
+Note: dependencies keep their own licenses (golang.org/x/*: BSD-3-Clause;
+gopkg.in/yaml.v3: MIT/Apache-2.0); none require action for MIT distribution
+of this source, but a binary-release process should ship their notices (M5).
+
+---
+
+## 2026-10-01 — SECURITY.md made accurate for today; owner action recorded
+
+`SECURITY.md` told reporters to use GitHub private vulnerability reporting and
+linked the advisory form, but the setting is not enabled (owner will do it). A
+security policy that promises a channel that does not exist is worse than none:
+a reporter may give up or post publicly. Rewritten so it is true now: it names
+private reporting as the preferred route *only if the button is shown*, and gives a
+working fallback (a public "Security contact request" issue with no technical
+details, answered by arranging a private channel). Response-time language is
+phrased as a goal, not a guarantee. A MAINTAINER TODO comment in the file says
+exactly what to delete once the setting is on. No personal email is published.
+
+## Owner action items (not code; nothing else will do these)
+
+- [ ] **Enable private vulnerability reporting** on the GitHub repo (Settings ->
+  Code security -> Private vulnerability reporting), then edit `SECURITY.md` as its
+  TODO comment describes (remove the "not confirmed to be enabled yet" sentence and
+  the fallback paragraph).
+- [ ] **Run GATE A** (`scripts/lan-test.sh`) on two real machines before any release
+  tag or M2 work: M1's crypto, the config rewrite and the discovery fix have never
+  run outside loopback.
+
+---
+
+## 2026-10-01 — Tracked milestone (not started): make pkg/sync tests deterministic
+
+**Evidence:** `pkg/sync` coverage has varied run to run across three separate
+sessions (88.1% vs 83.3% in M0; 88.1% / 83.3% again in M1 and M1.5-config), with
+no code change in between. Coverage that depends on the run means some
+statements execute only sometimes, i.e. timing decides what the tests exercise.
+That is a genuine race between the test and the code, not measurement noise.
+**Why it matters:** flaky tests get ignored, and ignored tests stop catching
+regressions; the engine is the part that prevents sync loops.
+**Required approach when we get to it (decided now so it is not diluted later):**
+find the actual cause first (run `go test -count=200 -race ./pkg/sync`, capture
+which lines differ between runs with per-run cover profiles, read the sleeps and
+ticker use in `engine_test.go` and `StartWatcher`); then fix it with
+*synchronization points* (channels/WaitGroups signalled by the code under test) or
+an *injected clock/ticker* so the engine can be stepped deterministically.
+**Explicitly not acceptable:** retries, `-count` loops in CI, or longer timeouts and
+sleeps — they hide the race without removing it. Done when: 500 consecutive
+`-race` runs produce identical coverage and zero failures.
+
+---
+
+## 2026-10-01 — Network-namespace harness (`scripts/netns-test.sh`): partial substitute for GATE A
+
+**Context:** GATE A (two real machines) is deferred indefinitely: no second machine.
+The riskiest never-exercised change is the beacon source-IP discovery fix. Loopback
+cannot test it at all: every address is the same host, which is exactly why the
+original ":9090 dials itself" bug survived the e2e suite.
+**Options:** (a) `ip netns` with veth + bridge (chosen); (b) bridged Docker
+containers; (c) VMs. **Is netns a good fit?** Yes for the product question, with one
+practical caveat: it needs root. That is fine for the maintainer (`sudo`), but it
+meant *I* could not run it directly in the dev sandbox (no passwordless sudo,
+AppArmor blocks unprivileged user namespaces, no internet to pull an image with a
+full `iproute2`). Rather than ship an untested script, I ran it inside a throwaway
+`docker run --privileged --network none` container chrooted into an Ubuntu Core
+userland (real `ip`, `bash`, coreutils). That made the *container's* network
+namespace the only thing touched; the host showed 0 namespaces and an unchanged link
+count before and after. Bridged containers (b) would also have worked without sudo
+for docker-group users and remain the next-best option if netns ever becomes a poor
+fit, but they need an image pull and give less control over addressing.
+**Topology:** three namespaces — two nodes (10.77.0.1, 10.77.0.2) and a "switch"
+with a Linux bridge — joined by veth pairs created *inside* the switch namespace, so
+no device is ever created in the host's namespace. Each node has a default route, as on
+a real LAN (without one the kernel refuses to send to 255.255.255.255).
+**Scenarios (both directions each):** (1) default limited broadcast
+255.255.255.255:9999; (2) subnet-directed broadcast 10.77.0.255:9999 (the documented
+fallback); each also asserts: the peer each node *dials* is the other node's real IP
+(`peer=10.77.0.2:9090` / `10.77.0.1:9090`) and never a wildcard or loopback; no WARN or
+ERROR lines; and a 1 MiB item arrives with a matching sha256 over real TCP.
+**Negative control (`--negative-control`):** builds the commit *before* the discovery
+fix and requires the harness to FAIL on it, and for the right reason (the pre-fix
+daemon sent to the advertised wildcard `:9090`, i.e. itself). A green harness that
+cannot go red proves nothing; this shows it can. Observed: pre-fix build never
+synced and logged the `to :9090` sends.
+**Teardown:** an EXIT trap kills the daemons, deletes all three namespaces (which
+destroys the veths and bridge) and the temp dir; verified after normal completion,
+a mid-run SIGTERM, and a failure before the topology exists (0 namespaces, 0
+daemons, 0 temp dirs left). SIGKILL cannot be trapped; `netns-test.sh cleanup`
+removes leftovers by name prefix (verified: removed 3 namespaces and their daemons).
+**Observation worth keeping:** a clipboard change made *before* a node has
+discovered any peer is dropped, not queued (the watcher records its hash, finds no
+peers and returns). The harness therefore writes fresh values until one arrives.
+Real users who copy within the first second or so of startup will lose that copy.
+Not fixed here; see Deferred findings.
+
+### What this DOES prove
+- Real IP addressing between two separate network stacks, and that discovery resolves
+  each peer to the other node's actual address (the source-IP fix), including via a
+  different broadcast destination.
+- UDP broadcast crossing real (virtual) interfaces and a bridge, with distinct source IPs.
+- TCP delivery between distinct addresses in both directions, including a 1 MiB item,
+  with the current crypto, config loading, authenticated beacons and replay checks all
+  active (the whole M1 + config stack, run as the real binary).
+- That the harness detects the original bug (negative control).
+
+### What this does NOT prove (GATE A is still required)
+- Wi-Fi client/AP isolation, real router or access-point broadcast handling, consumer
+  firewalls (ufw/firewalld/router rules), NAT, VLANs, packet loss, jitter or MTU limits.
+- Cross-OS or cross-architecture interop, or behaviour with a real X11/Wayland
+  clipboard (a fake `xclip` backed by files is used).
+- Real clock skew between machines (both namespaces share the host clock).
+- Anything about the systemd service (M2).
+**Do not mistake a green netns run for having passed GATE A.** `scripts/lan-test.sh`
+on two real machines remains required before any release tag; the script's own
+output says so.
+
+**CI:** added as a separate job (`netns-integration`). GitHub's `ubuntu-latest` has
+passwordless sudo and a kernel with network namespaces and bridge support, so it
+*should* run, but this could not be verified from the dev sandbox, so the job is
+`continue-on-error: true` until it has gone green once; then remove that line. It
+builds the pre-fix control binary as the normal user and passes it via `OLD_BIN`
+(root's Go cache is empty). Local run: `sudo ./scripts/netns-test.sh --negative-control`
+(build `bin/clipshare` first with `CGO_ENABLED=0` as your own user). A privileged
+container with `iproute2`, `bash` and coreutils should also work
+(`docker run --rm --privileged --network none -v "$PWD":/src -w /src IMAGE ...`) but
+was NOT verified with a stock image.
+
+---
+
 ## Deferred findings
 
 - **CRITICAL (M1):** key is SHA-256(password): unsalted, unstretched, so a
@@ -426,12 +690,12 @@ is not counted toward that package). `go build`, `go vet`, gofmt, and
   No replay protection (a captured frame can be replayed forever). Discovery
   is unauthenticated and the peer map is unbounded. Unbounded goroutines per
   inbound connection. All tracked in M1.
-- `pkg/config` is unused by `cmd/clipshare` (see inventory).
+- ~~`pkg/config` is unused by `cmd/clipshare`~~ — fixed in M1.5-config.
 - `pkg/sync` coverage varies between runs (88.1% vs 83.3%), implying
   timing-dependent tests that could flake in CI. Not investigated yet.
 - `pkg/sync.StartWatcher` swallows all clipboard read errors silently, which
   makes a broken xclip invisible to the user.
 - `sendBeacon` re-resolves the broadcast address every 3s and ignores errors;
   a broken `-bcast` value fails silently.
-- README references a nonexistent LICENSE file.
+- **Copies made before first discovery are silently lost.** The watcher records the clipboard hash, finds zero peers and drops the item; it is never retried when a peer appears. Surfaced by the netns harness. Fix options: keep the latest unsent item and flush on first peer, or log a debug line when dropping.
 - `transport.Server` handler does not receive the remote address, so "Received/rejected" logs cannot name the peer.

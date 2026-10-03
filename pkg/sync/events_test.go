@@ -65,7 +65,7 @@ func start(t *testing.T, e *Engine) (received <-chan clipboard.Item, stop func()
 	ctx, cancel := context.WithCancel(context.Background())
 	rec := make(chan clipboard.Item, 32)
 	done := make(chan error, 1)
-	go func() { done <- e.StartWatcher(ctx, func(it clipboard.Item) { rec <- it }) }()
+	go func() { done <- e.StartWatcher(ctx, func(it clipboard.Item, _ Meta) { rec <- it }) }()
 
 	return rec, func() {
 		cancel()

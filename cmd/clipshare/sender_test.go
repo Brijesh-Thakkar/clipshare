@@ -8,6 +8,7 @@ import (
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
+	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 )
 
 // fakeSeal stands in for wire.SealItem: it counts calls and produces a message whose
@@ -18,7 +19,7 @@ type fakeSeal struct {
 	err   error
 }
 
-func (f *fakeSeal) seal(item clipboard.Item) (protocol.Message, error) {
+func (f *fakeSeal) seal(item clipboard.Item, _ syncengine.Meta) (protocol.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -49,7 +50,7 @@ func TestSenderEncryptsOnceAndCountsSuccesses(t *testing.T) {
 
 	n := send(context.Background(),
 		[]string{"10.0.0.2:9090", "10.0.0.3:9090", "10.0.0.9:9090"},
-		clipboard.Item{Data: []byte("hi"), Format: clipboard.FormatText})
+		clipboard.Item{Data: []byte("hi"), Format: clipboard.FormatText}, syncengine.Meta{})
 
 	if n != 2 {
 		t.Fatalf("delivered = %d, want 2 (one peer failed)", n)
@@ -72,7 +73,7 @@ func TestSenderReportsZeroWhenEncryptionFails(t *testing.T) {
 	send := newSender((&fakeSeal{err: errors.New("rng broke")}).seal,
 		func(context.Context, string, protocol.Message) error { called = true; return nil })
 
-	if n := send(context.Background(), []string{"10.0.0.2:9090"}, clipboard.Item{Data: []byte("x")}); n != 0 {
+	if n := send(context.Background(), []string{"10.0.0.2:9090"}, clipboard.Item{Data: []byte("x")}, syncengine.Meta{}); n != 0 {
 		t.Fatalf("delivered = %d", n)
 	}
 	if called {
@@ -86,7 +87,7 @@ func TestSenderWithNoPeersSendsNothing(t *testing.T) {
 		t.Fatal("delivery attempted without peers")
 		return nil
 	})
-	if n := send(context.Background(), nil, clipboard.Item{Data: []byte("x")}); n != 0 {
+	if n := send(context.Background(), nil, clipboard.Item{Data: []byte("x")}, syncengine.Meta{}); n != 0 {
 		t.Fatalf("delivered = %d", n)
 	}
 	if enc.calls != 0 {

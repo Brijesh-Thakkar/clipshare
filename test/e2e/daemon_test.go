@@ -830,3 +830,119 @@ func TestPreV3PeerAnnouncementIsReportedAtInfoLevel(t *testing.T) {
 		}
 	}
 }
+
+// Two machines whose users copy at the same moment must END UP WITH THE SAME CLIPBOARD, whichever
+// copy each daemon happens to see first. (Two real daemons, loopback, stub xclip; the engine's unit
+// tests prove WHICH copy wins; this proves the assembled system converges.)
+func TestSimultaneousCopiesConvergeAcrossTwoDaemons(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+
+	ta, ua := freeTCPPort(t), freeUDPPort(t)
+	tb, ub := freeTCPPort(t), freeUDPPort(t)
+	a := startLoopbackNode(t, bin, dir, "a", ta, ua, ub)
+	b := startLoopbackNode(t, bin, dir, "b", tb, ub, ua)
+
+	// Wait until the two have found each other, observed by a copy actually crossing.
+	a.setClip(t, "warm-up")
+	eventually(t, "discovery (the warm-up copy to reach B)", 20*time.Second, func() bool { return b.clip() == "warm-up" })
+
+	for round := 0; round < 5; round++ {
+		a.setClip(t, fmt.Sprintf("round %d from A", round))
+		b.setClip(t, fmt.Sprintf("round %d from B", round))
+
+		eventually(t, fmt.Sprintf("round %d: both clipboards to agree", round), 15*time.Second, func() bool {
+			ca, cb := a.clip(), b.clip()
+			return ca == cb && strings.HasPrefix(ca, fmt.Sprintf("round %d from", round))
+		})
+
+		// And it stays that way: a later copy still propagates normally (no stuck state).
+		a.setClip(t, fmt.Sprintf("round %d follow-up", round))
+		eventually(t, fmt.Sprintf("round %d: a later copy to propagate", round), 15*time.Second, func() bool {
+			return b.clip() == fmt.Sprintf("round %d follow-up", round) && a.clip() == b.clip()
+		})
+	}
+
+	for _, n := range []*loopbackNode{a, b} {
+		if strings.Contains(n.logs.String(), "round ") {
+			t.Fatal("clipboard content appeared in a log")
+		}
+	}
+}
+
+// A DETERMINISTIC crossing of two conflicting copies. The daemons start unaware of each other (their
+// beacons go nowhere). B's user copies first, A's user copies later; each daemon holds its item because
+// it has no peer. Then the test introduces them with genuine signed beacons, so the two held items cross
+// on the wire at the same moment: B sends its OLDER copy to A while A sends its NEWER copy to B.
+//
+// With conflict resolution both machines end with the newer copy. Without it they would simply swap
+// (A gets B's old item, B gets A's new one) and never agree. This is the case the random test above hits
+// only about 1% of the time, because independent polling phases usually let one copy win outright.
+func TestOlderAndNewerCopiesCrossingOnTheWireResolveToTheNewer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+
+	ta, ua := freeTCPPort(t), freeUDPPort(t)
+	tb, ub := freeTCPPort(t), freeUDPPort(t)
+	nowhere := freeUDPPort(t) // nobody listens: neither daemon can find the other yet
+
+	a := startLoopbackNode(t, bin, dir, "a", ta, ua, nowhere)
+	b := startLoopbackNode(t, bin, dir, "b", tb, ub, nowhere)
+
+	b.setClip(t, "the OLDER copy, made on B")
+	eventually(t, "B to hold its copy (no peer yet)", 10*time.Second, func() bool {
+		return strings.Contains(b.logs.String(), "holding clipboard item")
+	})
+
+	time.Sleep(400 * time.Millisecond) // real elapsed time between the two copies, far above the clock resolution
+
+	a.setClip(t, "the NEWER copy, made on A")
+	eventually(t, "A to hold its copy (no peer yet)", 10*time.Second, func() bool {
+		return strings.Contains(a.logs.String(), "holding clipboard item")
+	})
+
+	// Introduce them: genuine signed beacons, each daemon told about the other's TCP address.
+	cipher, err := clipcrypto.NewCipher(daemonPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, intro := range []struct {
+		id      string
+		tcp     int // the address being announced
+		toUDP   int // the daemon being told
+		display string
+	}{
+		{"fake-b", tb, ua, "to A about B"},
+		{"fake-a", ta, ub, "to B about A"},
+	} {
+		reg := discovery.NewRegistry(intro.id, fmt.Sprintf("127.0.0.1:%d", intro.tcp),
+			fmt.Sprintf("127.0.0.1:%d", freeUDPPort(t)), fmt.Sprintf("127.0.0.1:%d", intro.toUDP))
+		reg.SetAuthenticator(cipher.BeaconAuth())
+		if err := reg.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer reg.Close()
+	}
+
+	eventually(t, "both machines to agree", 20*time.Second, func() bool {
+		return a.clip() == b.clip() && a.clip() != ""
+	})
+
+	const want = "the NEWER copy, made on A"
+	if a.clip() != want || b.clip() != want {
+		t.Fatalf("A has %q, B has %q; both should have the newer copy", a.clip(), b.clip())
+	}
+
+	// B said so: it received A's newer item and applied it; A received B's older item and kept its own.
+	eventually(t, "A to report keeping its newer copy", 10*time.Second, func() bool {
+		return strings.Contains(a.logs.String(), "kept a newer copy")
+	})
+}

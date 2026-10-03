@@ -108,6 +108,10 @@ func main() {
 	// they are unavailable. "xclip": always poll.
 	engine.SetEvents(cfg.ClipboardBackend == config.BackendAuto)
 
+	// Local copies are stamped with this node's label, so a tie in copy time is broken the same way
+	// on every machine.
+	engine.SetIdentity(senderID)
+
 	// Initialize and bind the TCP server FIRST.
 	//
 	// Discovery needs to advertise this address so that other peers
@@ -159,8 +163,9 @@ func main() {
 			return addrs
 		},
 		newSender(
-			func(item clipboard.Item) (protocol.Message, error) {
-				return wire.SealItem(cph, senderID, item, wire.CopyNow())
+			func(item clipboard.Item, meta syncengine.Meta) (protocol.Message, error) {
+				// The copy time is when the user copied, even if the item was held before sending.
+				return wire.SealItem(cph, senderID, item, wire.CopyMeta{CopiedAt: meta.CopiedAt, Seq: meta.Seq})
 			},
 			transport.Send,
 		),
@@ -204,7 +209,7 @@ func main() {
 			}
 
 			// Authenticate header and body together before anything is applied.
-			item, _, _, err := wire.OpenItem(cph, msg)
+			item, from, copied, err := wire.OpenItem(cph, msg)
 			if err != nil {
 				// The error is one of the crypto/wire sentinel errors (bad
 				// password/corrupt, replay, stale timestamp, unsupported format);
@@ -215,8 +220,17 @@ func main() {
 
 			slog.Debug("decrypted clipboard item", "bytes", len(item.Data))
 
-			if err := engine.OnRemoteItem(ctx, item); err != nil {
+			result, err := engine.ApplyRemote(ctx, item, from, syncengine.Meta{CopiedAt: copied.CopiedAt, Seq: copied.Seq})
+			if err != nil {
 				slog.Warn("failed to apply remote clipboard item", "err", err)
+				return
+			}
+
+			if result == syncengine.Superseded {
+				// Two machines copied at about the same time (or an old item arrived late): the newest
+				// copy won, deterministically, on every machine. Metadata only.
+				slog.Info("kept a newer copy; ignored an older remote item",
+					"remote", remote.String(), "remote_copied_at", copied.CopiedAt.Format(time.RFC3339Nano), "bytes", len(item.Data))
 			}
 		})
 
@@ -225,7 +239,7 @@ func main() {
 
 	// Start the local clipboard watcher.
 	go func() {
-		err := engine.StartWatcher(ctx, func(item clipboard.Item) {
+		err := engine.StartWatcher(ctx, func(item clipboard.Item, meta syncengine.Meta) {
 			if int64(len(item.Data)) > cfg.MaxPayloadSize {
 				slog.Warn(
 					"clipboard item exceeds max-payload-size; not sending",
@@ -237,7 +251,7 @@ func main() {
 
 			// Sends now if any peer is reachable; otherwise holds the item
 			// (bounded, latest only) and sends it when a peer appears.
-			dispatcher.OnLocalChange(ctx, item)
+			dispatcher.OnLocalChange(ctx, item, meta)
 		})
 
 		errCh <- err

@@ -32,7 +32,7 @@ func (f *fakeNet) peerList() []string {
 	return append([]string(nil), f.peers...)
 }
 
-func (f *fakeNet) send(_ context.Context, peers []string, item clipboard.Item) int {
+func (f *fakeNet) send(_ context.Context, peers []string, item clipboard.Item, meta Meta) int {
 	f.mu.Lock()
 	f.sent = append(f.sent, sendRecord{append([]string(nil), peers...), string(item.Data)})
 	n := f.delivered
@@ -94,7 +94,7 @@ func TestEarlyCopyIsDeliveredWhenAPeerAppears(t *testing.T) {
 	d := newTestDispatcher(f, c)
 	ctx := context.Background()
 
-	d.OnLocalChange(ctx, txt("early"))
+	d.OnLocalChange(ctx, txt("early"), Meta{})
 	eq(t, f.payloads(), nil) // nobody to send to yet
 
 	c.advance(2 * time.Second)
@@ -119,7 +119,7 @@ func TestOnlyTheLatestEarlyCopyIsKept(t *testing.T) {
 	ctx := context.Background()
 
 	for _, s := range []string{"one", "two", "three"} {
-		d.OnLocalChange(ctx, txt(s))
+		d.OnLocalChange(ctx, txt(s), Meta{})
 	}
 	f.setPeers("10.0.0.2:9090")
 	d.Flush(ctx)
@@ -133,7 +133,7 @@ func TestHeldItemExpiresAfterTheTTL(t *testing.T) {
 	d := newTestDispatcher(f, c)
 	ctx := context.Background()
 
-	d.OnLocalChange(ctx, txt("stale"))
+	d.OnLocalChange(ctx, txt("stale"), Meta{})
 	c.advance(30*time.Second + time.Second)
 
 	f.setPeers("10.0.0.2:9090")
@@ -152,7 +152,7 @@ func TestItemJustInsideTheTTLIsStillDelivered(t *testing.T) {
 	d := newTestDispatcher(f, c)
 	ctx := context.Background()
 
-	d.OnLocalChange(ctx, txt("fresh"))
+	d.OnLocalChange(ctx, txt("fresh"), Meta{})
 	c.advance(30 * time.Second)
 	f.setPeers("10.0.0.2:9090")
 	d.Flush(ctx)
@@ -164,7 +164,7 @@ func TestWithPeersPresentItemsGoOutImmediatelyAndNothingIsHeld(t *testing.T) {
 	d := newTestDispatcher(f, c)
 	f.setPeers("10.0.0.2:9090", "10.0.0.3:9090")
 
-	d.OnLocalChange(context.Background(), txt("now"))
+	d.OnLocalChange(context.Background(), txt("now"), Meta{})
 
 	eq(t, f.payloads(), []string{"now"})
 	if got := f.sent[0].peers; len(got) != 2 {
@@ -184,7 +184,7 @@ func TestItemIsHeldWhenNoPeerCouldBeReached(t *testing.T) {
 
 	f.setPeers("10.0.0.2:9090")
 	f.setDelivered(0) // peer is in the table but down
-	d.OnLocalChange(ctx, txt("unreachable-first"))
+	d.OnLocalChange(ctx, txt("unreachable-first"), Meta{})
 	eq(t, f.payloads(), []string{"unreachable-first"}) // it was attempted
 	if !d.hasHeld() {
 		t.Fatal("item not held after a delivery to nobody")
@@ -205,9 +205,9 @@ func TestNewerCopySupersedesTheHeldItem(t *testing.T) {
 	d := newTestDispatcher(f, c)
 	ctx := context.Background()
 
-	d.OnLocalChange(ctx, txt("old")) // held, no peers
+	d.OnLocalChange(ctx, txt("old"), Meta{}) // held, no peers
 	f.setPeers("10.0.0.2:9090")
-	d.OnLocalChange(ctx, txt("new")) // peers exist: sent now, supersedes "old"
+	d.OnLocalChange(ctx, txt("new"), Meta{}) // peers exist: sent now, supersedes "old"
 	d.Flush(ctx)
 
 	eq(t, f.payloads(), []string{"new"})
@@ -219,7 +219,7 @@ func TestHeldItemIsACopy(t *testing.T) {
 	d := newTestDispatcher(f, c)
 
 	buf := []byte("original")
-	d.OnLocalChange(context.Background(), clipboard.Item{Data: buf, Format: clipboard.FormatText})
+	d.OnLocalChange(context.Background(), clipboard.Item{Data: buf, Format: clipboard.FormatText}, Meta{})
 	copy(buf, "MUTATED!")
 
 	f.setPeers("10.0.0.2:9090")
@@ -236,13 +236,13 @@ func TestFlushNeverDeliversAnOlderItemAfterANewerOne(t *testing.T) {
 		d := newTestDispatcher(f, c)
 		ctx := context.Background()
 
-		d.OnLocalChange(ctx, txt("old")) // held
+		d.OnLocalChange(ctx, txt("old"), Meta{}) // held
 		f.setPeers("10.0.0.2:9090")
 
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() { defer wg.Done(); d.Flush(ctx) }()
-		go func() { defer wg.Done(); d.OnLocalChange(ctx, txt("new")) }()
+		go func() { defer wg.Done(); d.OnLocalChange(ctx, txt("new"), Meta{}) }()
 		wg.Wait()
 
 		got := f.payloads()
@@ -275,7 +275,7 @@ func TestRunFlushesOnPeerAppearedAndStopsOnCancel(t *testing.T) {
 	done := make(chan struct{})
 	go func() { d.Run(ctx); close(done) }()
 
-	d.OnLocalChange(ctx, txt("held"))
+	d.OnLocalChange(ctx, txt("held"), Meta{})
 	f.setPeers("10.0.0.2:9090")
 	d.PeerAppeared() // must not block, even called many times
 	d.PeerAppeared()

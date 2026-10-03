@@ -126,7 +126,7 @@ func startWatcher(t *testing.T, engine *Engine, ctx context.Context) (tk *manual
 	d := make(chan error, 1)
 
 	go func() {
-		d <- engine.StartWatcher(ctx, func(item clipboard.Item) { rec <- item })
+		d <- engine.StartWatcher(ctx, func(item clipboard.Item, _ Meta) { rec <- item })
 	}()
 
 	return tk, rec, d
@@ -509,7 +509,7 @@ func TestStartWatcherSurvivesTransientReadErrors(t *testing.T) {
 
 func TestStartWatcherRejectsBadConfiguration(t *testing.T) {
 	ctx := context.Background()
-	cb := func(clipboard.Item) {}
+	cb := func(clipboard.Item, Meta) {}
 
 	if err := NewEngine(nil, time.Second).StartWatcher(ctx, cb); err == nil {
 		t.Error("nil clipboard accepted")

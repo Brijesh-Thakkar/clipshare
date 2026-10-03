@@ -204,8 +204,8 @@ func (n *testNode) start(t *testing.T) {
 	go func() {
 		defer n.wg.Done()
 
-		_ = n.engine.StartWatcher(n.ctx, func(item clipboard.Item) {
-			msg, err := wire.SealItem(n.cipher, clipcrypto.SenderID{}, item, wire.CopyNow())
+		_ = n.engine.StartWatcher(n.ctx, func(item clipboard.Item, meta syncengine.Meta) {
+			msg, err := wire.SealItem(n.cipher, clipcrypto.SenderID{}, item, wire.CopyMeta{CopiedAt: meta.CopiedAt, Seq: meta.Seq})
 			if err != nil {
 				return
 			}

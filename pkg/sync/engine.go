@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -20,6 +21,55 @@ import (
 //   - echo prevention
 //
 // It does not know anything about TCP, sockets, or xclip.
+// Meta says when, and in what order, a clipboard item was copied on the node that copied it.
+type Meta struct {
+	// CopiedAt is when the user copied the item (the node's wall clock, millisecond resolution).
+	CopiedAt time.Time
+	// Seq counts that node's local copies since it started.
+	Seq uint64
+}
+
+// stamp totally orders copies across nodes: the later CopiedAt wins; equal times are broken by the
+// copying node's label, then by Seq. Every node applies the same rule to the same pair, so all of them
+// pick the same winner and converge, whatever order the items arrive in.
+type stamp struct {
+	at     int64 // unix milliseconds
+	sender [8]byte
+	seq    uint64
+}
+
+func newStamp(sender [8]byte, m Meta) stamp {
+	return stamp{at: m.CopiedAt.UnixMilli(), sender: sender, seq: m.Seq}
+}
+
+// after reports whether a is a strictly newer copy than b.
+func (a stamp) after(b stamp) bool {
+	if a.at != b.at {
+		return a.at > b.at
+	}
+	if c := bytes.Compare(a.sender[:], b.sender[:]); c != 0 {
+		return c > 0
+	}
+	return a.seq > b.seq
+}
+
+// Result says what ApplyRemote did.
+type Result int
+
+const (
+	// Applied: the remote item was written to the clipboard.
+	Applied Result = iota
+	// Superseded: this node already holds a newer copy (local or remote), so the item was ignored.
+	Superseded
+)
+
+func (r Result) String() string {
+	if r == Applied {
+		return "applied"
+	}
+	return "superseded"
+}
+
 type Engine struct {
 	board    clipboard.Clipboard
 	interval time.Duration
@@ -35,6 +85,15 @@ type Engine struct {
 
 	// now is the clock (injectable for tests).
 	now func() time.Time
+
+	// self labels this node's local copies (see stamp); zero unless SetIdentity is called.
+	self [8]byte
+	seq  uint64
+
+	// cur is the stamp of the newest copy this node knows about, local or applied from a peer.
+	// A remote item older than cur is ignored (simultaneous copies resolve deterministically).
+	cur    stamp
+	hasCur bool
 
 	// newTicker creates the polling tick source. It is time.NewTicker in
 	// production; tests replace it with a manually driven channel so the
@@ -88,6 +147,11 @@ func NewEngine(
 		now:       time.Now,
 	}
 }
+
+// SetIdentity sets the label stamped on this node's local copies. It is the tie-breaker when two
+// nodes copy within the same millisecond, so it should be the same label the node sends as its sender
+// id. Call before StartWatcher.
+func (e *Engine) SetIdentity(id [8]byte) { e.self = id }
 
 // SetEvents enables or disables use of the backend's change notifications. When disabled (or the
 // backend has none, or they fail) the engine polls. Call before StartWatcher.
@@ -145,7 +209,7 @@ func hashItem(item clipboard.Item) [32]byte {
 // is ignored.
 func (e *Engine) StartWatcher(
 	ctx context.Context,
-	onLocalChange func(item clipboard.Item),
+	onLocalChange func(item clipboard.Item, meta Meta),
 ) error {
 	if e.board == nil {
 		return errors.New("clipboard must not be nil")
@@ -184,7 +248,7 @@ func (e *Engine) StartWatcher(
 func (e *Engine) watchEvents(
 	ctx context.Context,
 	changes <-chan clipboard.Change,
-	onLocalChange func(item clipboard.Item),
+	onLocalChange func(item clipboard.Item, meta Meta),
 ) (ctxDone bool) {
 	// Whatever is on the clipboard when we start is processed once, as polling's first tick did.
 	e.handleEvent(ctx, onLocalChange)
@@ -206,7 +270,7 @@ func (e *Engine) watchEvents(
 
 // handleEvent reads the current clipboard after a change event and reports it, unless it is the
 // echo of a remote item or an immediate repeat.
-func (e *Engine) handleEvent(ctx context.Context, onLocalChange func(item clipboard.Item)) {
+func (e *Engine) handleEvent(ctx context.Context, onLocalChange func(item clipboard.Item, meta Meta)) {
 	item, err := e.readCurrent(ctx)
 	if err != nil {
 		return // empty, unsupported, or a transient error: wait for the next event
@@ -230,11 +294,11 @@ func (e *Engine) handleEvent(ctx context.Context, onLocalChange func(item clipbo
 		return
 	}
 
-	onLocalChange(item)
+	onLocalChange(item, e.noteLocalCopy())
 }
 
 // poll checks the clipboard every interval. It is the fallback for backends without change events.
-func (e *Engine) poll(ctx context.Context, onLocalChange func(item clipboard.Item)) error {
+func (e *Engine) poll(ctx context.Context, onLocalChange func(item clipboard.Item, meta Meta)) error {
 	ticks, stopTicker := e.newTicker(e.interval)
 	defer stopTicker()
 
@@ -262,9 +326,25 @@ func (e *Engine) poll(ctx context.Context, onLocalChange func(item clipboard.Ite
 			}
 
 			// Do not hold e.mu while invoking user/network code.
-			onLocalChange(item)
+			onLocalChange(item, e.noteLocalCopy())
 		}
 	}
+}
+
+// noteLocalCopy stamps a copy detected on this node and records it as the newest known copy. The stamp
+// is taken when the copy is DETECTED, which is what is reported later even if the item is held for a
+// while before it can be sent.
+func (e *Engine) noteLocalCopy() Meta {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.seq++
+	m := Meta{CopiedAt: e.now(), Seq: e.seq}
+
+	e.cur = newStamp(e.self, m)
+	e.hasCur = true
+
+	return m
 }
 
 // shouldProcess atomically checks whether a clipboard hash is new.
@@ -286,8 +366,16 @@ func (e *Engine) shouldProcess(hash [32]byte) bool {
 	return true
 }
 
-// OnRemoteItem receives a clipboard item from a remote network peer
-// and applies it to the local clipboard without triggering a sync loop.
+// OnRemoteItem applies an item as if it had just been copied: it is always newer than anything known.
+// Prefer ApplyRemote, which resolves conflicts using the item's real copy time.
+func (e *Engine) OnRemoteItem(ctx context.Context, item clipboard.Item) error {
+	_, err := e.ApplyRemote(ctx, item, [8]byte{}, Meta{CopiedAt: e.now()})
+	return err
+}
+
+// ApplyRemote receives a clipboard item from a remote network peer
+// and applies it to the local clipboard without triggering a sync loop, unless this node already holds a
+// newer copy (see stamp), in which case it is ignored and Superseded is returned.
 //
 // The deduplication state is updated BEFORE the clipboard write so that
 // the watcher cannot echo a successfully received remote clipboard item.
@@ -314,18 +402,26 @@ func (e *Engine) shouldProcess(hash [32]byte) bool {
 //
 // Holding the lock during Write also prevents a concurrent watcher from
 // changing lastHash between the write and a possible rollback.
-func (e *Engine) OnRemoteItem(
+func (e *Engine) ApplyRemote(
 	ctx context.Context,
 	item clipboard.Item,
-) error {
+	from [8]byte,
+	meta Meta,
+) (Result, error) {
 	if e.board == nil {
-		return errors.New("clipboard must not be nil")
+		return Applied, errors.New("clipboard must not be nil")
 	}
 
 	hash := hashItem(item)
+	incoming := newStamp(from, meta)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	// Conflict resolution: a remote item no newer than the newest copy we know of is dropped.
+	if e.hasCur && !incoming.after(e.cur) {
+		return Superseded, nil
+	}
 
 	previousHash := e.lastHash
 	previousHasLastHash := e.hasLastHash
@@ -346,8 +442,10 @@ func (e *Engine) OnRemoteItem(
 		e.hasLastHash = previousHasLastHash
 		e.remoteHash, e.remoteAt = previousRemoteHash, previousRemoteAt
 
-		return err
+		return Applied, err
 	}
 
-	return nil
+	e.cur, e.hasCur = incoming, true
+
+	return Applied, nil
 }

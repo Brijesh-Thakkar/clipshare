@@ -292,6 +292,8 @@ authoritative flag list.
 | `-max-payload-size` | `max_payload_size` | `10481664` | Largest clipboard item, in bytes, that is sent or accepted (1 to 10481664: the wire format's 10 MiB frame limit less headroom) |
 | `-log-level` | `log_level` | `info` | `debug`, `info`, `warn` or `error` |
 | `-clipboard-backend` | `clipboard_backend` | `auto` | How clipboard changes are detected: `auto` uses X11 change events when available (no polling, and copying identical content again is noticed) and falls back to polling; `xclip` always polls every `-interval` |
+| `-pull-threshold` | `pull_threshold` | `262144` | Items of at least this many bytes are announced with a small message and sent only when a receiver asks for them (**debounced pull**: copying several large items in a row transfers only the last). `0` sends everything inline. This is not lazy transfer: receivers ask after a short delay, not when you paste |
+| `-pull-settle` | `pull_settle` | `2s` | How long a receiver waits for a newer announcement before fetching the latest (100ms to 1m) |
 | `-config` | n/a | see below | Path to a YAML config file |
 | `-password-file` | **not allowed in YAML** | none | **A password source is required.** File holding the shared password (mode 0600, owned by you); `-` reads stdin |
 | `-password` | **not allowed in YAML** | none | **Deprecated and insecure** (visible in `ps` and shell history). Use `-password-file` |

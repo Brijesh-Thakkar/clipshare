@@ -47,7 +47,20 @@ type Config struct {
 	// ClipboardBackend selects how clipboard changes are detected: "auto" uses the windowing
 	// system's change events when available and falls back to polling; "xclip" always polls.
 	ClipboardBackend string `yaml:"clipboard_backend"`
+
+	// PullThreshold is the content size, in bytes, from which an item is announced with a small ref and
+	// sent only when the receiver asks (debounced pull) instead of being sent inline. 0 disables it.
+	PullThreshold int64 `yaml:"pull_threshold"`
+
+	// PullSettle is how long a receiver waits for a newer announcement before it fetches the latest one.
+	PullSettle time.Duration `yaml:"pull_settle"`
 }
+
+// Debounced-pull bounds.
+const (
+	MinPullSettle = 100 * time.Millisecond
+	MaxPullSettle = 1 * time.Minute
+)
 
 // Clipboard backend choices.
 const (
@@ -66,6 +79,8 @@ type CLIFlags struct {
 	ConfigPath     *string
 
 	ClipboardBackend *string
+	PullThreshold    *int64
+	PullSettle       *time.Duration
 
 	// Provided records which CLI flags were explicitly supplied
 	// by the user.
@@ -90,6 +105,11 @@ func DefaultConfig() Config {
 		LogLevel:       "info",
 
 		ClipboardBackend: BackendAuto,
+
+		// Small items cost less to send than to announce and fetch; images and large text are what
+		// pile up when the user copies several in a row.
+		PullThreshold: 256 * 1024,
+		PullSettle:    2 * time.Second,
 	}
 }
 
@@ -204,6 +224,14 @@ func (c *Config) Validate() error {
 		)
 	}
 
+	if c.PullThreshold < 0 || c.PullThreshold > MaxPayloadSize {
+		return fmt.Errorf("pull_threshold must be between 0 (disabled) and %d bytes", MaxPayloadSize)
+	}
+
+	if c.PullSettle < MinPullSettle || c.PullSettle > MaxPullSettle {
+		return fmt.Errorf("pull_settle must be between %s and %s", MinPullSettle, MaxPullSettle)
+	}
+
 	if strings.TrimSpace(c.LogLevel) == "" {
 		return errors.New("log_level is required")
 	}
@@ -268,6 +296,14 @@ func applyCLIOverrides(cfg *Config, flags CLIFlags) {
 
 	if isProvided(flags, "clipboard-backend") {
 		cfg.ClipboardBackend = *flags.ClipboardBackend
+	}
+
+	if isProvided(flags, "pull-threshold") {
+		cfg.PullThreshold = *flags.PullThreshold
+	}
+
+	if isProvided(flags, "pull-settle") {
+		cfg.PullSettle = *flags.PullSettle
 	}
 }
 

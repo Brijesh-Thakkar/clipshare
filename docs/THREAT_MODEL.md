@@ -95,7 +95,17 @@ version is reported to the operator from an authenticated beacon, so the report 
     clipboard locally, and the daemon writes remote text into the clipboard
     unconditionally: a *legitimate* peer (or A4) can put dangerous text there
     (e.g. a shell command). Treat pasted content as untrusted.
-12. **Only text** is synchronised today.
+12. **Images are decoded by the application you paste into.** The daemon validates a PNG's signature and declared size
+    (at most 32768 px a side, 100 megapixels) and never decodes pixels, but a malicious image from a password holder
+    still reaches whatever application pastes it; image decoder bugs are that application's. Treat pasted images like pasted text: untrusted.
+13. **Conflict resolution trusts wall clocks.** The newest copy time wins, so a password holder with a clock up to 60 s
+    ahead (the most a receiver accepts) wins every simultaneous-copy conflict, and an honest machine with a fast clock
+    wins more often. It cannot be used to read or forge anything beyond what a password holder can already do.
+14. **Debounced pull lets a password holder cost a receiver one pending fetch.** An announced item that is never served,
+    or served slowly, ties up at most one fetch per receiver for the 20 s reply timeout; announcements above
+    `max_payload_size` are refused before any fetch, and serving is capped at 4 concurrent fetches.
+15. **The copy time inside the seal is not visible to a passive observer**, but the message type (clip/ref/fetch/data), the
+    format and the size are, as in the header section above.
 
 ## 6. Assumptions
 

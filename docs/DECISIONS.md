@@ -1247,6 +1247,62 @@ cannot discriminate because independent polling phases rarely cross.
 5309102) was amended before M3 was reviewed, to replace a test that could not fail. It was unpushed, untagged and
 unreviewed; this is the disclosure the rule requires.
 
+## 2026-10-03 — M3 steps 3-8 and 10: what was built, what was measured, and debounced pull
+
+**Format-agnostic engine, images (steps 3-4).** The engine moves `clipboard.Item{Data, Format}` and never branches on
+what a format means; the preference list is PNG then text. The X11 backend (`pkg/clipboard/x11`, xclip subprocesses) asks
+for `TARGETS` first and reads the best supported one. Content from the clipboard AND from peers is validated before it is
+written anywhere (`clipboard.Validate`: PNG signature and IHDR, at most 32768 pixels a side and 100 megapixels, no pixel
+decoding), and reads are size-capped by killing xclip. xclip stderr is classified (empty vs unavailable) instead of
+treating every exit status 1 alike.
+
+**Change detection (steps 5-6).** `github.com/jezek/xgb` (see the dependency record above) subscribes to XFixes selection
+events; the engine uses them when the backend implements the optional `clipboard.Notifier` and falls back to polling by
+itself (`-clipboard-backend xclip` forces polling). Events fix the re-copy papercut (copying identical content again is a
+new event) while still suppressing the echo of the daemon's own write (5 s window) and immediate repeats (1 s). Measured
+(`docs/MEASUREMENTS.md`, i5-13420H, Xvfb, one machine; read as orders of magnitude): a polling tick for text costs 5.6 ms
+with two xclip processes and 3.6 ms after reading `UTF8_STRING` directly; idle CPU is about 0-1 ms/s with events versus
+13-25 ms/s polling text and 47-91 ms/s polling a PNG at 500/250 ms; peak RSS 94 vs 131 MiB for a PNG. Detection by
+events is therefore the default, polling stays as a permanent fallback.
+
+**Binary dedupe (step 8).** Item identity is an incremental SHA-256 over format and bytes, with no copy of the payload; a
+test pins that hashing a large item does not allocate a second copy.
+
+**Debounced pull (step 7) — NOT lazy transfer.** Items of at least `pull_threshold` bytes (default 256 KiB, 0 disables) are
+announced with a small sealed `ref` (copy time, format, size, SHA-256, a random token, the sender's port) and sent only
+when the receiver asks (`fetch` -> `data`, on one connection). The receiver waits `pull_settle` (default 2 s) after the
+last announcement and fetches ONLY the latest. What it buys: copying several large items in quick succession transfers one,
+not all (the e2e burst test: four copies, one served fetch). What it does NOT do: the receiver fetches whether or not
+anyone pastes, so it is not lazy transfer. Genuinely lazy transfer is option (d) from the M3 questions (the receiver owns
+the X selection and fetches when another application asks to paste); it is the recorded eventual target, to be built on
+the same `ref`/`fetch`/`data` messages once the X11 selection-ownership work exists. Design points:
+- Sender keeps ONE snapshot (the latest announced item), replaced and freed by the next announcement and released by
+  timer after 2 minutes; a fetch for a replaced/expired item gets an authenticated "gone" reply, which the receiver treats
+  as superseded, not as a failure.
+- Receiver: one pending announcement and at most one fetch in flight (concurrency bounded by construction). A new
+  announcement restarts the settle delay and cancels a running fetch. An announcement that conflict resolution would ignore
+  is not fetched at all, and the check is repeated before applying.
+- Failed fetch: retried once after 1 s, then reported at WARN; the clipboard is untouched. A peer that vanishes
+  mid-transfer ends that way (e2e test kills the sender).
+- Verification: `OpenData` accepts bytes only if token, format, size and SHA-256 match the ref; images are validated again.
+- Hostile peers: an announcement larger than `max_payload_size`, an unsolicited `data`, a wrong password and a future copy
+  time are each rejected with a logged reason; serving fetches is capped at 4 at once (each holds a sealed copy).
+- Transport gained `ServeReply`/`Replier`/`Request` (a reply on the same connection, length-checked before reading).
+- Honest limit: a password holder can announce an item and never serve it, or serve it slowly; the cost is bounded to one
+  pending fetch per receiver and the 20 s reply timeout.
+
+**Test-harness lessons recorded.** (1) The first daemon wiring commit for debounced pull did not actually change the sender
+(the edit did not apply); unit tests on the service passed and only the two-daemon e2e tests exposed it. The next commit says so.
+(2) Since events became the default, any daemon backed by a FILE behind a fake xclip must run `-clipboard-backend xclip`;
+the systemd test's peer did not, inherited the session's real DISPLAY, and failed peer->daemon sync until fixed. (3) The
+netns image scenarios (3-4 in `scripts/netns-test.sh`) were written and their helpers exercised with a shim for
+`ip netns exec`, but the harness as a whole has NOT been run (needs root). (4) Known limit: when the daemon itself
+owns the clipboard through its own xclip process, a fallback read-path test cannot exercise TARGETS fallbacks (tested directly instead).
+
+**History note.** Besides the amended commit already disclosed above, one commit in this stretch was repaired by a follow-up
+commit rather than an amend (the wiring correction), and the transport single-reply test was strengthened after I found my
+own mutation check of it had been invalid (the mutant did not compile and the filter hid it).
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

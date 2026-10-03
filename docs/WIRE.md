@@ -1,6 +1,6 @@
 # ClipShare Wire Protocol, version 3
 
-Status: implemented on branch `feat/m3-wire-format` (text clips only so far). This document is the
+Status: implemented on branch `feat/m3-wire-format` (text and PNG clips, copy metadata, and debounced pull: `ref`/`fetch`/`data`). This document is the
 specification for review; the code in `pkg/protocol` (header, framing), `pkg/crypto` (sealed body) and
 `pkg/wire` (joining them) must match it, and `TestWireSpecExampleVector` fails if the example below drifts.
 Reasoning for each decision is in `docs/DECISIONS.md` ("M3 step 1").
@@ -15,7 +15,7 @@ loudly, not silently: see section 8.
 TCP connection (one message per connection today)
  └─ message  = header (16 bytes, plaintext)  ||  body (header.Length bytes)
       └─ body for TypeClip = sealed body = sender || timestamp || nonce || AES-256-GCM(ciphertext || tag)
-           └─ plaintext = the clipboard bytes (format given by header.Format)
+           └─ plaintext = copy metadata (17 bytes) || the clipboard bytes (format given by header.Format)
 ```
 
 Discovery is separate: signed JSON beacons over UDP broadcast (section 9).
@@ -36,7 +36,7 @@ Discovery is separate: signed JSON beacons over UDP broadcast (section 9).
 That lets any build, old or new, recognise a ClipShare message and say "unsupported version N" instead of
 misparsing. The version is checked immediately after the magic, before any other field is interpreted.
 
-Example (a text clip whose sealed body is 60 bytes: 44 bytes of overhead + a 16-byte clipboard item):
+Example header (a text message whose sealed body is 60 bytes: 44 bytes of overhead + 16 bytes of plaintext; this illustrates the header only):
 
 ```
 43 4c 53 48 | 03 | 01 | 00 00 | 00 01 | 00 00 | 00 00 00 3c
@@ -49,16 +49,16 @@ Example (a text clip whose sealed body is 60 bytes: 44 bytes of overhead + a 16-
 |---|---|---|
 | 0 | invalid | never valid |
 | 1 | `clip` | **implemented**: a whole clipboard item, inline |
-| 2 | `ref` | defined, **not implemented**: announces a lazily transferred item (size, content hash, transfer token) |
-| 3 | `fetch` | defined, **not implemented**: asks for the bytes behind a token |
-| 4 | `data` | defined, **not implemented**: carries (a chunk of) the requested bytes |
+| 2 | `ref` | **implemented** (debounced pull, section 11): announces an item whose bytes are sent only on request |
+| 3 | `fetch` | **implemented**: asks the announcing peer for the bytes behind a token |
+| 4 | `data` | **implemented**: the reply to a `fetch` on the same connection (the item, or an authenticated "gone") |
 | 0x05-0x0F | | reserved for further clipboard-transfer messages |
 | 0x10-0x1F | | reserved for pairing / key agreement (a future Noise handshake) |
 | 0x20-0x7F | | unassigned |
 | 0x80-0xFF | | reserved for experiments, never assigned |
 
-A defined-but-unimplemented type is *framed* correctly and then refused by the daemon with a logged reason
-(it is not silently ignored).
+A type or format a build does not implement is *framed* correctly and then refused with a logged reason (it is not
+silently ignored). A `data` message nobody asked for is refused (section 11).
 
 ### Format ids
 
@@ -69,7 +69,7 @@ characters, and its meaning is fixed by this table.
 |---|---|---|
 | 0 | (none) | for messages that concern no format |
 | 1 | `text/plain;charset=utf-8` | implemented |
-| 2 | `image/png` | defined; the framing accepts it, the X11 backend is step 4 of M3 |
+| 2 | `image/png` | implemented; validated on send and on receipt (PNG signature and IHDR, at most 32768 px a side and 100 megapixels, no pixel decoding) |
 | 3 | `text/html` | reserved, **unsupported**: refused with `ErrUnsupportedFormat` so the id is never reused |
 | 4-0x7FFF | | unassigned |
 | 0x8000-0xFFFF | | experiments, never assigned |
@@ -152,7 +152,7 @@ Each rejection has its own error and, in the daemon, an observable event (see se
 - A pre-v3 or other-version peer is the one framing error a human can act on: it is logged at **warn**, throttled to
   one line per 30 s, with what to do ("upgrade so all peers match"), and is visible at the default log level.
 - Crypto/format rejections: "rejected incoming clipboard message" with the reason (warn).
-- A defined but unimplemented message type: rejected with its type named (warn), not ignored.
+- A message type that is not valid in that position (for example an unsolicited `data`): rejected with its type named (warn), not ignored. Every `ref`/`fetch` rejection (bad seal, oversize, unsupported format, future time, too many concurrent fetches) is logged the same way; fetch outcomes (applied, superseded, gone, failed) are logged by the puller.
 
 ## 8. Compatibility policy
 
@@ -168,7 +168,36 @@ window. The host a peer is reached at is the packet's source IP; only the port c
 beacon from a peer on another version (including a pre-v3 peer, recognised by verifying its old signing format) is not
 registered, and is reported to the operator ("peer speaks an OLDER protocol ... upgrade").
 
-## 10. Not yet specified
+## 10. Copy metadata (inside the sealed body of a `clip`)
 
-Lazy transfer (`ref`/`fetch`/`data` bodies, tokens, chunking, cancellation), copy metadata for conflict resolution,
-compression (M4). They will extend this document and use only the reserved space above, so version 3 stays 3.
+The sealed plaintext of a `clip` is `[meta version = 1 (1)][copy time: unix ms (8)][copy counter (8)][content]`, a 17-byte
+prefix. It is inside the seal on purpose: it is not needed before decryption, and a plaintext copy time would tell a passive
+observer exactly when the user copies things. It exists for conflict resolution: a receiver applies a remote item only if
+it is newer than the newest copy it knows about (later copy time wins; ties break by the sender label bytes, then the
+counter), so machines that copy at the same moment converge. A copy time more than 60 s ahead of the receiver's clock is
+refused (`ErrCopyTimeInFuture`) so that nobody can win every future conflict by forging one. Wall clocks bound how good this
+is; see `DECISIONS.md` (M3 step 9).
+
+## 11. Debounced pull (`ref`, `fetch`, `data`)
+
+Not lazy transfer: it skips transfers of items replaced within moments, nothing more (`DECISIONS.md`, M3 step 7). All three
+messages are sealed like a `clip` (the header, including the type, is authenticated).
+
+- **`ref`** (header format = the announced item's format). Plaintext: `[meta v1 (1)][copy time (8)][counter (8)][size (8)]
+  [SHA-256 of the content (32)][token (16)][sender port (2)]` = 75 bytes. The receiver fetches from the connection's source
+  address and this port. Refused if the size exceeds the receiver's `max_payload_size`, the format is unsupported, or the copy
+  time is in the future.
+- **`fetch`** (format 0). Plaintext: the 16-byte token. Sent on a new connection to the announcer, which replies on it.
+- **`data`** (format = the item's format; format 0 means "gone"). Plaintext: `[token (16)][content]`. The receiver
+  accepts it only if token, format, size and SHA-256 equal the ref, and re-validates images. "Gone" (format 0, token only)
+  is authenticated, tells the receiver the item was replaced or expired, and is treated as superseded, not as an error.
+  A `data` message arriving as an ordinary incoming message is refused as unsolicited.
+
+The sender holds one snapshot (the latest announced item) for at most 2 minutes. A receiver keeps one pending announcement,
+waits `pull_settle` after the last one, and fetches only the latest. Serving fetches is capped at 4 at a time; a requester
+checks the reply's length against its limit before reading.
+
+## 12. Not yet specified
+
+Chunked or streamed transfer, cancellation, compression (M4), receiver-owned lazy transfer (option (d)). They will use only
+the reserved space above, so version 3 stays 3.

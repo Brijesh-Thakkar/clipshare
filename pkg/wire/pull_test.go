@@ -3,7 +3,9 @@ package wire
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"testing"
 	"time"
 
@@ -183,4 +185,27 @@ func TestGoneReplyIsAuthenticatedAndDistinct(t *testing.T) {
 	if _, err := OpenData(cipher(t, "other"), m, ref); errors.Is(err, ErrGone) || err == nil {
 		t.Fatalf("an unauthenticated gone reply was believed: %v", err)
 	}
+}
+
+func textItem(b []byte) clipboard.Item {
+	return clipboard.Item{Data: b, Format: clipboard.FormatText}
+}
+
+func cipherF(f *testing.F) *crypto.Cipher {
+	f.Helper()
+	c, err := crypto.NewCipherWithParams("pw", cheap)
+	if err != nil {
+		f.Fatal(err)
+	}
+	return c
+}
+
+// sampleRefBytes is a well-formed ref plaintext, the fuzzer's seed.
+func sampleRefBytes() []byte {
+	ref := sampleRef(textItem([]byte("seed")))
+	p := ref.Meta.marshal()
+	p = binary.BigEndian.AppendUint64(p, ref.Size)
+	p = append(p, ref.Hash[:]...)
+	p = append(p, ref.Token[:]...)
+	return binary.BigEndian.AppendUint16(p, ref.Port)
 }

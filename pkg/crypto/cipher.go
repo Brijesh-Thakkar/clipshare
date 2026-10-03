@@ -49,22 +49,71 @@ var DefaultParams = Params{Time: 3, MemoryKiB: 64 * 1024, Threads: 4}
 // but the real defence is a long random password. See docs/DECISIONS.md.
 var kdfSalt = []byte("clipshare/v2/argon2id/psk-salt")
 
+// KeyVersion is the protocol version the derived keys belong to. It is part of EVERY
+// HKDF label, so keys of different protocol versions are cryptographically independent
+// even though they come from the same password and the same Argon2id master key.
+//
+// It must equal protocol.Version (a test in pkg/wire enforces that), and any future
+// wire-format bump must bump it. Never reuse a label across versions: with a shared key,
+// whether a message from one version can be accepted by another would depend on the two
+// versions' associated-data layouts never colliding, a fragile argument that this makes
+// unnecessary. See docs/DECISIONS.md ("HKDF labels are version-bound").
+const KeyVersion = 3
+
+// keyInfo builds the HKDF info string for a key purpose under a protocol version.
+func keyInfo(purpose string, version int) string {
+	return fmt.Sprintf("clipshare v%d %s", version, purpose)
+}
+
 const (
-	kdfKeyLen     = 32
-	infoMsgKey    = "clipshare v2 message key"
-	infoBeaconKey = "clipshare v2 beacon auth key"
-	nonceLen      = 12
+	kdfKeyLen = 32
+	nonceLen  = 12
+
+	purposeMessage = "message key"
+	purposeBeacon  = "beacon auth key"
+
+	// legacyKeyVersion is the last protocol version whose beacons we still need to
+	// RECOGNISE (not accept). Its beacon key exists only to authenticate "an older peer is
+	// on this network" reports; no legacy MESSAGE key is derived at all, so nothing a
+	// pre-v3 peer sends can ever be opened.
+	legacyKeyVersion = 2
 )
+
+// derivedKeys are the keys obtained from one Argon2id master key.
+type derivedKeys struct {
+	message      []byte // current version: encrypts and authenticates clipboard messages
+	beacon       []byte // current version: signs discovery beacons
+	legacyBeacon []byte // previous version: verifies (never signs) old-peer beacons, recognition only
+}
+
+// deriveKeys expands master into independent, purpose- and version-bound keys.
+func deriveKeys(master []byte) (derivedKeys, error) {
+	var k derivedKeys
+	var err error
+
+	if k.message, err = hkdf.Key(sha256.New, master, nil, keyInfo(purposeMessage, KeyVersion), kdfKeyLen); err != nil {
+		return k, fmt.Errorf("derive message key: %w", err)
+	}
+	if k.beacon, err = hkdf.Key(sha256.New, master, nil, keyInfo(purposeBeacon, KeyVersion), kdfKeyLen); err != nil {
+		return k, fmt.Errorf("derive beacon key: %w", err)
+	}
+	if k.legacyBeacon, err = hkdf.Key(sha256.New, master, nil, keyInfo(purposeBeacon, legacyKeyVersion), kdfKeyLen); err != nil {
+		return k, fmt.Errorf("derive legacy beacon key: %w", err)
+	}
+
+	return k, nil
+}
 
 // Cipher seals and opens messages. It is safe for concurrent use.
 //
 // Decrypt also enforces replay protection, so a Cipher used to receive
 // carries state (the seen-message cache). Use one Cipher per process.
 type Cipher struct {
-	aead      cipher.AEAD
-	beaconKey []byte
-	now       func() time.Time
-	replay    *replayGuard
+	aead            cipher.AEAD
+	beaconKey       []byte
+	legacyBeaconKey []byte
+	now             func() time.Time
+	replay          *replayGuard
 }
 
 // Option customises a Cipher.
@@ -111,17 +160,12 @@ func NewCipherWithParams(password string, p Params, opts ...Option) (*Cipher, er
 
 	master := argon2.IDKey([]byte(password), kdfSalt, p.Time, p.MemoryKiB, p.Threads, kdfKeyLen)
 
-	msgKey, err := hkdf.Key(sha256.New, master, nil, infoMsgKey, kdfKeyLen)
+	keys, err := deriveKeys(master)
 	if err != nil {
-		return nil, fmt.Errorf("derive message key: %w", err)
+		return nil, err
 	}
 
-	beaconKey, err := hkdf.Key(sha256.New, master, nil, infoBeaconKey, kdfKeyLen)
-	if err != nil {
-		return nil, fmt.Errorf("derive beacon key: %w", err)
-	}
-
-	block, err := aes.NewCipher(msgKey)
+	block, err := aes.NewCipher(keys.message)
 	if err != nil {
 		return nil, fmt.Errorf("init aes: %w", err)
 	}
@@ -130,7 +174,13 @@ func NewCipherWithParams(password string, p Params, opts ...Option) (*Cipher, er
 		return nil, fmt.Errorf("init gcm: %w", err)
 	}
 
-	return &Cipher{aead: aead, beaconKey: beaconKey, now: o.now, replay: newReplayGuard(o.skew, o.max)}, nil
+	return &Cipher{
+		aead:            aead,
+		beaconKey:       keys.beacon,
+		legacyBeaconKey: keys.legacyBeacon,
+		now:             o.now,
+		replay:          newReplayGuard(o.skew, o.max),
+	}, nil
 }
 
 // SenderID identifies the sending node inside a sealed body.

@@ -137,6 +137,7 @@ func main() {
 
 	// Only holders of the password can announce themselves as peers.
 	registry.SetAuthenticator(cph.BeaconAuth())
+	registry.SetLegacyAuthenticator(cph.LegacyBeaconAuth()) // recognise (never accept) pre-v3 peers
 
 	// A copy made before any peer is known is held and delivered when one
 	// appears, instead of being silently dropped.

@@ -8,7 +8,12 @@ package crypto
 // whenever the format string differs, so "a different format fails
 // authentication" still means what it says. crypto treats the header as opaque.
 
-import "crypto/sha256"
+import (
+	"crypto/hkdf"
+	"crypto/sha256"
+
+	"golang.org/x/crypto/argon2"
+)
 
 func standInHeader(format string) []byte {
 	sum := sha256.Sum256([]byte("test-header|" + format))
@@ -29,3 +34,13 @@ const (
 	offTimestamp = len(SenderID{})
 	offNonce     = len(SenderID{}) + 8
 )
+
+// masterFor and hkdfFor expose the two derivation steps so tests can play the part of another
+// protocol version that shares the password and master key.
+func masterFor(password string) []byte {
+	return argon2.IDKey([]byte(password), kdfSalt, testParams.Time, testParams.MemoryKiB, testParams.Threads, kdfKeyLen)
+}
+
+func hkdfFor(master []byte, info string) ([]byte, error) {
+	return hkdf.Key(sha256.New, master, nil, info, kdfKeyLen)
+}

@@ -112,7 +112,11 @@ type Registry struct {
 	broadcastAddr string
 
 	auth Authenticator
-	now  func() time.Time
+	// legacyAuth verifies the previous protocol version's beacons so an old peer can be
+	// recognised and reported. It is never used to sign, and a beacon that verifies with it
+	// is never registered.
+	legacyAuth Authenticator
+	now        func() time.Time
 
 	// onNewPeer, if set, is called (never with mu held) when a peer address
 	// appears that was not in the registry, including a restarted peer.
@@ -159,6 +163,12 @@ func (r *Registry) SetOnNewPeer(f func(Peer)) {
 // Call before Start.
 func (r *Registry) SetOnIncompatible(f func(host, reason string)) {
 	r.onIncompatible = f
+}
+
+// SetLegacyAuthenticator lets the registry authenticate beacons from the previous protocol
+// version, so it can tell the operator an older peer needs upgrading. Optional. Call before Start.
+func (r *Registry) SetLegacyAuthenticator(a Authenticator) {
+	r.legacyAuth = a
 }
 
 // SetAuthenticator makes the registry sign outgoing beacons and drop
@@ -410,7 +420,7 @@ func (r *Registry) check(b Beacon) (verdict, string) {
 		}
 	}
 
-	if fresh && r.auth.Verify(b.legacySigningInput(), mac) {
+	if fresh && r.legacyAuth != nil && r.legacyAuth.Verify(b.legacySigningInput(), mac) {
 		return verdictIncompatible, fmt.Sprintf("peer speaks an OLDER protocol (before version 3; this build speaks %d)", protocol.Version)
 	}
 

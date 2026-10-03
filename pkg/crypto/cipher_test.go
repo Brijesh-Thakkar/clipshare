@@ -2,10 +2,7 @@ package crypto
 
 import (
 	"bytes"
-	"crypto/hkdf"
-	"crypto/sha256"
 	"errors"
-	"golang.org/x/crypto/argon2"
 	"sync"
 	"testing"
 )
@@ -304,18 +301,5 @@ func TestBeaconAuthSignVerify(t *testing.T) {
 	}
 	if b.Verify(msg, nil) || b.Verify(msg, mac[:10]) {
 		t.Fatal("missing/truncated mac verified")
-	}
-}
-
-func TestBeaconKeyIsSeparateFromMessageKey(t *testing.T) {
-	c := newTestCipher(t, "pw")
-	if bytes.Equal(c.beaconKey, make([]byte, len(c.beaconKey))) {
-		t.Fatal("beacon key is zero")
-	}
-	// Domain separation: a MAC over a message must not double as anything
-	// usable under the message-encryption key. Sanity: keys differ.
-	msgKey, _ := hkdf.Key(sha256.New, argon2.IDKey([]byte("pw"), kdfSalt, testParams.Time, testParams.MemoryKiB, testParams.Threads, kdfKeyLen), nil, infoMsgKey, kdfKeyLen)
-	if bytes.Equal(msgKey, c.beaconKey) {
-		t.Fatal("beacon key equals message key")
 	}
 }

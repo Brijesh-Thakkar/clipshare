@@ -805,7 +805,7 @@ func TestPreV3PeerAnnouncementIsReportedAtInfoLevel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth := good.BeaconAuth()
+	auth := good.LegacyBeaconAuth() // a v2 peer signed with the v2-labelled beacon key
 
 	// Exactly what a v2 daemon broadcast: no "proto" field, signed over the v2 input.
 	ts := time.Now().Unix()

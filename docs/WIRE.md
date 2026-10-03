@@ -101,8 +101,11 @@ flips each of the 128 header bits and requires decryption to fail. Consequences:
 relabelled as an image, a clip body cannot be replayed as a fetch or data message, and a changed length cannot make
 the stream parse differently, all without invalidating the tag.
 
-Key: Argon2id(password, fixed application salt) once at startup, then HKDF-SHA256 to a purpose-bound message key
-(unchanged from v2). Nonces are random 96-bit values (analysis in `DECISIONS.md`, M1.4).
+Key: Argon2id(password, fixed application salt) once at startup, then HKDF-SHA256 to purpose-bound AND
+**version-bound** keys: the HKDF info string is `"clipshare v<protocol version> <purpose>"`, so v3 message and beacon keys
+are independent of any other version's, even from the same password. (v3 also derives the v2-labelled *beacon* key,
+solely to authenticate "an older peer is on this network" reports; no older message key is ever derived.) Nonces are
+random 96-bit values (analysis in `DECISIONS.md`, M1.4).
 
 **Replay protection (receiver, after authentication):** the timestamp must be within +/-60 s of the receiver's clock and
 the (nonce, sender) pair must not have been seen in the window; a bounded cache fails closed when full.

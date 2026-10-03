@@ -1090,7 +1090,7 @@ format is changed once, deliberately, first.
 8. **Beacons carry the signed protocol version.** An *authenticated* beacon from another version (including a pre-v3 peer,
    recognised by verifying its old signing format) is not registered but is reported at WARN, throttled, with "upgrade all
    peers". Unauthenticated claims produce no report, so the message cannot be used to spam the operator.
-9. **HKDF purpose labels are unchanged** (`"clipshare v2 message key"`, `"... beacon auth key"`). They name key *purposes*,
+9. *(SUPERSEDED 2026-10-03: labels are now version-bound; see the entry "HKDF labels are now version-bound".)* **HKDF purpose labels are unchanged** (`"clipshare v2 message key"`, `"... beacon auth key"`). They name key *purposes*,
    not the protocol version; renaming them would also have broken recognising pre-v3 beacons. Honest consequence: a v2 and
    a v3 node derive the same message key, so protection against cross-version confusion comes from the header magic/version
    and the different AAD layout, not from key separation.
@@ -1131,6 +1131,43 @@ header's reserved bytes stay for protocol use.
 step 5) and for option (d). If declined, step 5 falls back to cheaper polling via the `TARGETS`/`TIMESTAMP` approach, whose
 applicability depends on the application that owns the selection (unverified, see the earlier entry) and the re-copy
 papercut stays deferred with the reasoning written down.
+
+---
+
+## 2026-10-03 — HKDF labels are now version-bound (supersedes M3 step-1 item 9)
+
+**Challenge (owner):** keeping the labels at "v2" meant a v2 and a v3 node derive the SAME message key, with only the
+header/AAD layout preventing cross-version confusion: "a subtle crypto argument; make the case or change it."
+**I could not make the case cleanly, so I changed it.** Attempting the case "exactly what could an attacker try with
+matching keys, and why does the AAD block it" gave this:
+- *Naive replay of a captured v2 message into a v3 receiver:* blocked, because the AAD byte strings differ (v2: 43 bytes for
+  text; v3: 32), and GCM's tag covers the AAD and its length. But that rests on a contingent fact (the length of the one
+  format string v2 ever sent).
+- *Crafted message:* AAD(v2) = `0x02 || sender(8) || ts(8) || len(2) || format` and AAD(v3) = `header(16) || sender'(8) || ts'(8)`.
+  For a 13-byte format string both are 32 bytes, and the bytes can be re-split so the SAME AAD is authenticated. A password
+  holder running a modified v2 sender (or a bug) can produce a v2 message that a shared-key v3 receiver opens at the crypto layer.
+  What stopped it was **a different layer**: the framing parser refuses a header that does not begin with the magic. Defence
+  that lives in another layer is exactly the fragile kind of argument.
+  **Demonstrated, not asserted:** `TestSharedKeysWouldAcceptACraftedCrossVersionMessage` builds that message, shows a receiver
+  holding the *shared* key ACCEPTS it, and shows the real v3 receiver REJECTS the identical construction.
+**Change:** every HKDF label now carries the protocol version (`"clipshare v3 message key"`, `"clipshare v3 beacon auth key"`)
+via `crypto.KeyVersion`, so message and beacon keys of different versions are independent even from the same password and
+Argon2id master. `TestKeyVersionTracksTheProtocolVersion` fails the build if the protocol is bumped without the labels.
+`TestEveryKeyIsIndependent`, `TestV2MessagesCannotBeOpenedByV3` and `TestV3MessagesCannotBeOpenedWithTheV2Key` cover the rest;
+mutation-checked (reusing the v2 label fails the crafted-message test; deriving the legacy beacon key with the current label
+fails two tests).
+**Old-peer detection, and an honest deviation from the suggestion.** The owner suggested detecting an old peer from the
+beacon's version field *before* key derivation. A v2 beacon has no version field (it predates the field), so absence of `proto`
+is only an unauthenticated hint any LAN host could fake to make the operator see "an older peer is here". To keep the report
+trustworthy, the node derives ONE extra key: the v2-labelled **beacon** key, used only to verify (never to sign, never for
+messages) that a beacon was produced by a password holder on the old protocol. A beacon that verifies that way is never
+registered. **No legacy MESSAGE key is derived at all**, so nothing an old peer sends can ever be opened. Risk of the extra key:
+none beyond another derived HMAC key held in memory; it cannot be used to forge anything a v3 node accepts (tested: a
+current-key MAC over the old format, and a legacy-key MAC over the new format, are both rejected).
+**Argon2id master and salt are deliberately unchanged:** HKDF with distinct `info` strings from one master yields independent
+keys, and changing the salt would force a second 64 MiB/43 ms derivation just to recognise old beacons.
+**Rule for the future:** every wire-format bump must bump `crypto.KeyVersion` (and the protocol version) together; labels are
+never reused across versions.
 
 ---
 

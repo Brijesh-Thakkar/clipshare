@@ -142,3 +142,11 @@ func TestWrongPasswordIsRejected(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// Key labels carry the protocol version. If the wire protocol is bumped and this is
+// forgotten, two versions would share message keys; this fails the build instead.
+func TestKeyVersionTracksTheProtocolVersion(t *testing.T) {
+	if crypto.KeyVersion != int(protocol.Version) {
+		t.Fatalf("crypto.KeyVersion = %d but protocol.Version = %d: bump them together", crypto.KeyVersion, protocol.Version)
+	}
+}

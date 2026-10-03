@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -550,4 +551,40 @@ func TestEngineIsFormatAgnostic(t *testing.T) {
 	}
 
 	stopWatcher(t, cancel, done)
+}
+
+// Identity of an item is its format and its exact bytes, binary or not, and computing it must not
+// copy the payload (large images are hashed on every poll tick in the fallback mode).
+func TestItemIdentityIsExactBinaryContentAndDoesNotCopyThePayload(t *testing.T) {
+	a := clipboard.Item{Data: []byte{0x00, 0xff, 0x00, 0x89, 'P', 'N', 'G'}, Format: clipboard.FormatPNG}
+	same := clipboard.Item{Data: append([]byte(nil), a.Data...), Format: clipboard.FormatPNG}
+
+	if hashItem(a) != hashItem(same) {
+		t.Fatal("identical bytes and format hashed differently")
+	}
+
+	flipped := clipboard.Item{Data: append([]byte(nil), a.Data...), Format: clipboard.FormatPNG}
+	flipped.Data[3] ^= 1
+	if hashItem(a) == hashItem(flipped) {
+		t.Fatal("a single flipped bit was not noticed")
+	}
+
+	// NUL bytes must not truncate or confuse the hash input (format || 0x00 || data).
+	withNul := clipboard.Item{Data: []byte("x\x00y"), Format: clipboard.FormatText}
+	without := clipboard.Item{Data: []byte("xy"), Format: clipboard.FormatText}
+	if hashItem(withNul) == hashItem(without) {
+		t.Fatal("NUL byte ignored")
+	}
+
+	big := clipboard.Item{Data: make([]byte, 8<<20), Format: clipboard.FormatPNG}
+
+	// Bytes allocated, not allocation COUNT: copying the payload is one huge allocation.
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_ = hashItem(big)
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 64<<10 {
+		t.Fatalf("hashing an 8 MiB item allocated %d bytes; it must not copy the payload", got)
+	}
 }

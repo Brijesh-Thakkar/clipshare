@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 )
@@ -35,6 +36,9 @@ type Clipboard struct {
 	// MaxBytes caps how much content a Read accepts (0 means DefaultMaxBytes). A larger
 	// clipboard is reported as ErrTooLarge and xclip is stopped, rather than buffered.
 	MaxBytes int64
+
+	// own tracks this Clipboard's own Writes so Changes does not report them back.
+	own ownWrites
 }
 
 // Compile-time assertion that Clipboard implements the backend interface.
@@ -294,9 +298,14 @@ func (x *Clipboard) Write(ctx context.Context, item clipboard.Item) error {
 	cmd := x.command(ctx, args...)
 	cmd.Stdin = bytes.NewReader(item.Data)
 
+	// This Write will produce a selection-owner event; Changes must not report it as a copy.
+	x.own.begin(time.Now())
+
 	// xclip forks into the background to serve the selection and the parent exits once it owns it;
 	// with a bytes.Reader on Stdin, exec copies the data in a goroutine and Run waits for it.
 	if err := cmd.Run(); err != nil {
+		x.own.abort()
+
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

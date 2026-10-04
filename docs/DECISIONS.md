@@ -1303,6 +1303,78 @@ owns the clipboard through its own xclip process, a fallback read-path test cann
 commit rather than an amend (the wiring correction), and the transport single-reply test was strengthened after I found my
 own mutation check of it had been invalid (the mutant did not compile and the filter hid it).
 
+## 2026-10-04 — M3.5 verification debt: INCR, real applications, Gate A script, fuzzing, measurements, clock drift
+
+**Why this milestone exists.** Three times a unit-level test or an unchecked mutation passed while the truth was elsewhere. M3.5
+closes what could be closed on one machine and says exactly what could not. New standing rules (STATUS.md section 5): a claim about
+cross-process behaviour needs a daemon-level or e2e test, and a mutation check counts only if the mutant compiled AND failed a named test.
+
+**INCR (item 2).** The daemon itself never speaks the X selection protocol for data; `xclip` does, in both directions, so "does the
+code handle INCR" reduces to "does xclip, with owners and requestors that are not xclip". Shown, not assumed, with a hand-written ICCCM
+owner/requestor (`internal/xtest`) that forces INCR and records that it did: a 6 MiB PNG served by INCR is read back identical; the
+daemon's 6 MiB write is pasted intact by a foreign requestor and xclip as owner was OBSERVED answering by INCR; GTK serves a 2.9 MB image
+(INCR in practice) through two daemons; the size cap holds during an incremental transfer. **One real bug found and fixed:** an owner that
+starts INCR and then stalls blocked xclip and therefore the watcher goroutine (which has the daemon's deadline-free context), so no later
+copy would ever be noticed. `x11.Clipboard.Timeout` (default 20 s) now bounds every xclip run; proven at daemon level (the daemon
+recovers and syncs the next copy; with a 24 h timeout the test fails). Limits not covered: an INCR transfer from a real browser or Qt
+application; items above `max-payload-size` (10 MiB) are refused anyway.
+
+**Real applications (item 1).** Genuine GTK 3 programs (PyGObject, `Gtk.Clipboard`) are producers and consumers through two real daemons,
+including a program that behaves like a clipboard manager (`docs/REAL_APPS.md` has the risk table and the manual checklist). Findings:
+(1) GTK rewrites CR/CRLF to LF in text it serves (toolkit behaviour; found because a CRLF test string lost a byte; confirmed with raw xclip);
+(2) a clipboard manager re-asserting ownership caused 44 sends instead of 1 when the echo suppression was disabled, and exactly 1 with it
+(so the suppression is load-bearing, and the first version of this test, which only checked that traffic eventually stopped, passed against
+that mutant); (3) an image offered only as BMP/JPEG/TIFF is ignored without any message. Not testable here: Qt (no bindings), browsers,
+Wayland-native clients, a real manager daemon.
+
+**Gate A script (item 3).** `scripts/lan-test.sh` now covers short text, 1 MiB text, ~2 MB PNG (announce/fetch and INCR), tiny PNGs (inline) and a
+burst (one fetch), with SHA-256 PASS/FAIL per item and a `report` with explicit pass criteria. `scripts/lan-test-selfcheck.sh` runs the whole
+matrix on one host through the script itself (two daemons, two Xvfb, real xclip) so the first two-machine run is not the first run of the
+script; it found three bugs of mine (pipefail+SIGPIPE, an unbounded `xclip -o`, quoting) and fails when the pull path is not exercised
+(`LANTEST_PULL=0`). It is not Gate A.
+
+**Fuzzing (item 4).** Round 1, 2026-10-04 06:15-07:20, six targets in parallel, `-parallel 1` each, 65 minutes each (3900 s), on the
+dev machine (the first attempt, started the evening before, was lost to a reboot with its logs, and counts for nothing):
+
+| target | executions | corpus entries found | findings |
+|---|---|---|---|
+| FuzzParseHeader (`pkg/protocol`) | 155,750,411 | 16 | none |
+| FuzzReadMessage (`pkg/protocol`) | 141,623,242 | 30 | none |
+| FuzzParseBeacon (`pkg/discovery`) | 85,512,153 | 513 | none |
+| FuzzOpenPullMessages (`pkg/wire`) | 106,572,080 | 36 | none |
+| FuzzDecrypt (`pkg/crypto`) | 30,806,112 | 9 | none |
+| FuzzRoundTrip (`pkg/crypto`) | 12,170,170 | 15 | none |
+
+Round 2 (125 minutes each) is recorded below when it finishes. "No finding" is the absence of a crash or invariant violation in the
+inputs tried, not a proof; the fuzz targets only reach the parsers, not the transport or daemon.
+
+**Measurements (item 5).** `docs/MEASUREMENTS.md` sections 3-4: inline transfer is about 10 ms per MiB on loopback (22 ms for 1 MiB, 89 ms
+for 8 MiB); with announce/fetch the latency is the settle delay plus 3-36 ms of fetch (default 2 s settle, so an image appears about two
+seconds after the copy); under a one-copy-per-2-s image workload events cost 3-7x less CPU than polling. Loopback only.
+
+**Clock drift: what a user actually experiences (verified with a real daemon).** Beacons and messages both use a +/-60 s window, so the
+thresholds coincide:
+1. *A peer whose clock is more than 60 s off is never discovered, and NOTHING says so.* An authenticated beacon outside the window is dropped
+   with no log line at any level (shown: genuinely signed beacons 5 minutes in the past and future leave the daemon "holding" a copy with
+   `peers_known=0` and no warning; the same peer with a correct clock is then found). **This is a silent failure and a papercut worth fixing:**
+   the user sees a daemon that runs and syncs with nobody. Proposed fix (not done): report an authenticated-but-stale beacon at WARN, throttled
+   per host, with the measured skew ("peer X has a clock about N s off; sync needs under 60 s"), worded to allow for a replayed old beacon (a
+   LAN attacker can replay a captured beacon to trigger the warning, which costs nothing but a misleading line).
+2. *If the skew appears after discovery* (an NTP step, a suspend/resume), the receiver rejects the message at WARN with
+   `message timestamp outside accepted window (check clocks on both machines)`; the SENDER sees a successful send and no error, so the
+   problem is visible only in the receiver's log.
+3. *Below 60 s but nonzero,* newest-copy-wins is biased towards the machine whose clock runs ahead: its copies win conflicts made within that
+   skew of the other machine's. The user sees, rarely, a copy of theirs replaced by the other machine's older one; the daemon logs
+   `kept a newer copy; ignored an older remote item` (INFO) on the machine that ignored it. A forged future copy time is refused beyond 60 s.
+`lan-test.sh` prints both machines' epoch times and `run` warns about this, because Gate A is exactly where it would bite.
+
+**Papercuts found and NOT fixed (named, to be scheduled).**
+- A copy larger than `max-payload-size` is silently not synced (verified: no log line at debug level). The cause is the existing deferred
+  finding that the engine swallows clipboard read errors. 4K screenshots can exceed 10 MiB.
+- An image offered only in an unsupported format is silently ignored.
+- Clock drift beyond 60 s fails silently at discovery (above).
+- A copied password is synced like any other text; the "do not record" hints of password managers are not honoured.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated
@@ -1310,7 +1382,7 @@ own mutation check of it had been invalid (the mutant did not compile and the fi
 - ~~`pkg/config` is unused by `cmd/clipshare`~~ — fixed in M1.5-config.
 - ~~`pkg/sync` coverage varies between runs~~ — root-caused and fixed in M2.5.1.
 - `pkg/sync.StartWatcher` swallows all clipboard read errors silently, which
-  makes a broken xclip invisible to the user.
+  makes a broken xclip invisible to the user, **and makes an over-limit copy silent** (verified in M3.5; see above).
 - `sendBeacon` re-resolves the broadcast address every 3s and ignores errors;
   a broken `-bcast` value fails silently.
 - ~~Duplicate sends after a peer restarts~~ — fixed in M2.5.3.

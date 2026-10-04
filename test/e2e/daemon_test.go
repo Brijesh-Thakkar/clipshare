@@ -588,7 +588,7 @@ func startLoopbackNodeLevel(t *testing.T, bin, dir, name, level string, tcp, udp
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fake := "#!/bin/sh\ncase \"$*\" in\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *\" -o\"*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; cat \"$FAKE_CLIP_FILE\" ;;\n *\" -i\"*) cat > \"$FAKE_CLIP_FILE.tmp\" && mv \"$FAKE_CLIP_FILE.tmp\" \"$FAKE_CLIP_FILE\" ;;\nesac\n"
+	fake := "#!/bin/sh\ncase \"$*\" in\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *\" -o\"*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; d=\"$(cat \"$FAKE_CLIP_FILE\")\"; sleep ${FAKE_READ_DELAY:-0}; printf %s \"$d\" ;;\n *\" -i\"*) cat > \"$FAKE_CLIP_FILE.tmp\" && mv \"$FAKE_CLIP_FILE.tmp\" \"$FAKE_CLIP_FILE\" ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(binDir, "xclip"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}

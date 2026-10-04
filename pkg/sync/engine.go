@@ -90,6 +90,11 @@ type Engine struct {
 	self [8]byte
 	seq  uint64
 
+	// applyGen counts remote items applied (or attempted) by ApplyRemote. A watcher notes it BEFORE it reads
+	// the clipboard and discards the read if it changed: that read may have been taken before the remote item was
+	// written, and would otherwise be mistaken for a newer local copy and sent back over the item just received.
+	applyGen uint64
+
 	// cur is the stamp of the newest copy this node knows about, local or applied from a peer.
 	// A remote item older than cur is ignored (simultaneous copies resolve deterministically).
 	cur    stamp
@@ -271,15 +276,36 @@ func (e *Engine) watchEvents(
 // handleEvent reads the current clipboard after a change event and reports it, unless it is the
 // echo of a remote item or an immediate repeat.
 func (e *Engine) handleEvent(ctx context.Context, onLocalChange func(item clipboard.Item, meta Meta)) {
-	item, err := e.readCurrent(ctx)
-	if err != nil {
-		return // empty, unsupported, or a transient error: wait for the next event
+	var (
+		item clipboard.Item
+		hash [32]byte
+		now  time.Time
+	)
+
+	// A read that raced with a remote apply is stale: read again (a few times) rather than report it.
+	for attempt := 0; ; attempt++ {
+		if attempt == 3 {
+			slog.Debug("clipboard kept changing under the watcher; waiting for the next event")
+			return
+		}
+
+		gen := e.generation()
+
+		var err error
+		if item, err = e.readCurrent(ctx); err != nil {
+			return // empty, unsupported, or a transient error: wait for the next event
+		}
+
+		hash = hashItem(item)
+		now = e.now()
+
+		e.mu.Lock()
+		if e.applyGen == gen {
+			break // e.mu stays held for the decision below
+		}
+		e.mu.Unlock()
 	}
 
-	hash := hashItem(item)
-	now := e.now()
-
-	e.mu.Lock()
 	suppress := (e.remoteAt != (time.Time{}) && e.remoteHash == hash && now.Sub(e.remoteAt) < echoWindow) ||
 		(e.reportAt != (time.Time{}) && e.reportHash == hash && now.Sub(e.reportAt) < repeatWindow)
 	if !suppress {
@@ -308,6 +334,8 @@ func (e *Engine) poll(ctx context.Context, onLocalChange func(item clipboard.Ite
 			return nil
 
 		case <-ticks:
+			gen := e.generation()
+
 			item, err := e.readCurrent(ctx)
 			if err != nil {
 				// A temporary clipboard error should not terminate the
@@ -321,7 +349,7 @@ func (e *Engine) poll(ctx context.Context, onLocalChange func(item clipboard.Ite
 
 			hash := hashItem(item)
 
-			if !e.shouldProcess(hash) {
+			if !e.shouldProcess(hash, gen) {
 				continue
 			}
 
@@ -347,14 +375,27 @@ func (e *Engine) noteLocalCopy() Meta {
 	return m
 }
 
-// shouldProcess atomically checks whether a clipboard hash is new.
+// generation returns the current apply generation (see applyGen).
+func (e *Engine) generation() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return e.applyGen
+}
+
+// shouldProcess atomically checks whether a clipboard hash is new, for a read that began at apply generation
+// gen. A read that overlapped a remote apply is stale and is never new.
 //
 // The hash is recorded before the caller invokes its callback. This is
 // important because the callback may transmit the item while another
 // goroutine concurrently receives a remote clipboard item.
-func (e *Engine) shouldProcess(hash [32]byte) bool {
+func (e *Engine) shouldProcess(hash [32]byte, gen uint64) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	if e.applyGen != gen {
+		return false
+	}
 
 	if e.hasLastHash && e.lastHash == hash {
 		return false
@@ -432,6 +473,8 @@ func (e *Engine) ApplyRemote(
 	if e.hasCur && !incoming.after(e.cur) {
 		return Superseded, nil
 	}
+
+	e.applyGen++
 
 	previousHash := e.lastHash
 	previousHasLastHash := e.hasLastHash

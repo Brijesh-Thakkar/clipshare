@@ -74,6 +74,7 @@ transport 86.2%.
 
 | M2.6 weak tests | `m2.6-weak-tests` (`feat/m2.6-weak-tests`) | The six absence-after-sleep tests rewritten around observed events, each shown falsifiable; `transport.Limits.OnFrameError` added so rejected frames are observable; `go test -race -count=20 ./...` stable. |
 
+| M3.6 silent failures | `m3.6-silent-failures` (`feat/m3.6-silent-failures`) | Every path that discarded a copy without a log line audited (table in `DECISIONS.md`) and fixed: clock-drift and wrong-password beacons, full peer table, over-limit and unsupported-format copies, unreadable clipboard, held and expired copies, over-limit inbound frames; plus sealed `ack` messages so a sender learns when the receiver refused its copy. README gained "What ClipShare tells you" and the passwords-are-synced note. |
 | M3.5 verification debt | `m3.5-verification-debt` (`feat/m3.5-verification-debt`) | INCR proven with foreign owners/requestors (and a stalled-owner hang fixed), GTK 3 producers/consumers and a clipboard-manager model in the e2e suite, Gate A script extended to images and announce/fetch (plus a one-host self-check), fuzzing 65+ min per target, transfer/CPU measurements, clock-drift behaviour documented. See `DECISIONS.md` "M3.5" and `REAL_APPS.md`. |
 | M3 wire format + images | `m3-wire-format` (`feat/m3-wire-format`) | v3 header with every bit authenticated, version-bound key labels, copy metadata inside the seal, PNG support with validation, XFixes change events (re-copy papercut fixed, idle CPU measured), format-agnostic engine, newest-copy-wins conflict resolution, **debounced pull** (not lazy transfer), two-daemon e2e image/pull tests, netns image scenarios (written, **not run**). Details: `DECISIONS.md` "M3 steps 3-8 and 10" and "M3 step 9", `WIRE.md`. |
 
@@ -124,7 +125,7 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 - Large PNGs are validated but not decoded; decoder bugs in the pasting application are out of scope (`THREAT_MODEL.md`).
 
 **Found in M3.5 (not fixed; details in `DECISIONS.md`)**
-- Clock drift beyond 60 s makes discovery fail **silently** (verified); an over-limit copy is silently not synced (the engine swallows read errors); an image offered only as BMP/JPEG/TIFF is silently ignored; a copied password is synced (password-manager hints not honoured); GTK rewrites CR/LF to LF in text it serves.
+- ~~Clock drift beyond 60 s fails silently; an over-limit copy is silently not synced; an unsupported image format is silently ignored~~ — fixed in M3.6 (each now logs at the default level). Still true: a copied password is synced (documented in the README); GTK rewrites CR/LF to LF in text it serves.
 
 **Packaging / process**
 15. `golang.org/x/crypto` is pinned to v0.45.0 because newer releases raise the module's Go minimum to 1.26.
@@ -162,6 +163,10 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 - **Treat every LAN peer as hostile.** Discovery is not authentication; beacons and frames are unauthenticated input.
 - **Validate before allocating.** Every network length is bounds-checked first, and buffers grow with bytes actually received.
 - **Do not invent performance numbers.** Distinguish target / measurement / benchmark / acceptance criterion; record real output.
+- **Silent failures are bugs (owner rule, 2026-10-04).** This daemon has no UI, so a log line is the only channel the user has. Anything that
+  silently discards a copy, or lets a sender believe a copy arrived when it did not, is a bug regardless of whether the code is working as
+  designed. Every new path that drops, refuses or skips something must say so at a level the user sees by default (WARN for something to act on,
+  INFO for something expected), with the reason and what to do, never with clipboard content, and with a test that the line appears.
 - **Cross-process claims need cross-process proof (owner rule, 2026-10-03).** Any claim about behaviour that spans processes
   (the daemon sends X, a peer receives Y, a flag changes what goes on the wire, a service starts) must be proven by a
   daemon-level or e2e test, never by unit tests alone. Three times a unit-level test proved nothing while an e2e test found

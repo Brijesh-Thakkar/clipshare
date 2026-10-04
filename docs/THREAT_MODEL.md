@@ -106,6 +106,11 @@ version is reported to the operator from an authenticated beacon, so the report 
     `max_payload_size` are refused before any fetch, and serving is capped at 4 concurrent fetches.
 15. **The copy time inside the seal is not visible to a passive observer**, but the message type (clip/ref/fetch/data), the
     format and the size are, as in the header section above.
+16. **Acks are sealed and only follow authentication.** A rejection reply is sent only after the message authenticated, so it is never an oracle for
+    the password, and an attacker without the password cannot forge one to make a sender believe its copy was refused. A password holder can still
+    send false acks (they are fully trusted), which can make a sender log a misleading warning.
+17. **Warnings can be provoked by a LAN host.** Beacons that fail authentication and over-limit frames are reported at WARN, throttled (one line per
+    host and kind per interval, bounded memory). A stranger can therefore cause a log line, not more.
 
 ## 6. Assumptions
 

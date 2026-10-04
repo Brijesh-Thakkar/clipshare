@@ -19,6 +19,28 @@
 
 ---
 
+## What ClipShare tells you (logs are the only channel)
+
+ClipShare has no window or tray icon: its log (`journalctl --user -u clipshare`, or the terminal) is the only way it can tell you
+something went wrong. A copy that is not synced is reported, never dropped in silence. At the default level (`info`) you will see:
+
+| You see | Meaning |
+|---|---|
+| `no peer is reachable yet; holding the copy...` | Your copy is waiting for another machine to appear (up to 30 s). |
+| `a copy was not delivered: no peer appeared in time` (WARN) | The held copy expired: it reached nobody. Check the other machine is running, on this network, with the same password. |
+| `a copy was not synced: it is larger than the size limit` (WARN) | Over `-max-payload-size` (default about 10 MB; a 4K screenshot can exceed it). |
+| `a copy was not synced: it is in a format ClipShare cannot carry` (INFO) | Only text and PNG images sync; the formats the application offered are listed. |
+| `a peer on this network cannot sync with this node: clock mismatch` (WARN) | Another machine's clock is more than 60 s off: enable NTP on one of them. Until then they cannot find each other. |
+| `a discovery message ... failed authentication` (WARN) | Usually a different password on the other machine. |
+| `a peer rejected our copy` (WARN) | The other machine received the copy and refused it; the reason and what to do are in the line. |
+| `a message was dropped: it is larger than this node accepts` (WARN) | The sender's `-max-payload-size` is larger than this machine's. |
+
+**Everything you copy is sent to every peer, including passwords.** ClipShare syncs the clipboard as it is; it does not honour the
+"do not record this" hints some password managers attach (for example `x-kde-passwordManagerHint`). If you copy a password it goes to
+every machine that shares your password. Peers are fully trusted (see the security model above).
+
+---
+
 ## Security model (read before use)
 
 ClipShare uses a **shared password**. Every device knows the same password;

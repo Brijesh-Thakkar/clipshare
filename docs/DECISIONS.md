@@ -1480,6 +1480,41 @@ out to be in the test, because the investigation path crosses real code.** (And 
 owns a socket; `xprobe` exercises the same connection route the daemon uses. Prefer a probe that takes the production path over an inspection that reasons about it, and
 test every check inside the environment it guards, not beside it.
 
+## 2026-10-04 — M3.6 silent failures: audit of every path that discards a copy, and what was done
+
+**Principle.** The daemon has no UI: a log line is the only channel the user has. Anything that silently discards a copy, or lets a sender think a
+copy arrived when it did not, is a bug whether or not the code works as designed (STATUS.md, standing rules).
+
+**Audit.** Every path that drops, refuses or skips something, and its state before and after:
+
+| Path | Before | Now |
+|---|---|---|
+| Authentic beacon outside the +/-60 s window (clock drift) | dropped, no log at any level | WARN, throttled per host: peer, size and direction of the skew, "or a replayed old beacon", enable NTP |
+| Beacon that parses but fails authentication (different password) | dropped silently | WARN, throttled: likely cause is a different password |
+| Authentic peer refused because the 64-entry table is full | dropped silently | WARN, throttled |
+| Local copy larger than max-payload-size | engine swallowed the read error; silent | WARN with the limit and the flag to raise |
+| Local copy in a format we do not carry (BMP, JPEG, file list) | backend said "empty"; silent | INFO naming the offered formats; backend returns NoSupportedFormatError; the unit test that pinned ErrEmpty was rewritten |
+| Clipboard unreadable (xclip down, stalled owner), invalid image | swallowed | WARN with the reason; polling reports a given skip once and re-arms after a successful read |
+| Copy made with no peer known | DEBUG hold line | INFO once per episode, with a hint |
+| Held copy expires (reached nobody) | DEBUG | WARN with a checklist |
+| Inbound message over this node's limit (sender configured larger) | DEBUG "invalid frame"; the sender saw success | throttled WARN naming the likely cause |
+| Receiver refuses an authenticated message (clock, replay, size, content, own label, apply failure) | logged on the RECEIVER only; the sender saw success | sealed `ack` on the same connection; the sender logs a WARN with the peer's reason and a hint |
+| Engine gave up re-reading a clipboard that kept changing | DEBUG | INFO |
+| Echo suppression, immediate repeats, frames from scanners (bad magic, truncated) | DEBUG | unchanged: these are normal or hostile noise, not a copy the user expects to sync |
+| Already fine (checked): remote item applied/superseded (INFO), apply failure, rejected messages and fetch outcomes (WARN/INFO), send failures (WARN), connection-limit rejects (throttled) | | |
+
+**Acks (design).** New message type 5, sealed, on the same connection (WIRE.md 11b). Only refusals after authentication are acknowledged, so an ack is never
+a password oracle. The sender waits up to 3 s; a receiver that predates acks closes the connection and that is "unacknowledged", not an error, so the
+protocol version stays 3. A rejected copy is not counted as delivered (it is held like any undelivered copy; a persistent clock mismatch therefore warns
+again on each new peer appearance until the hold expires). Superseded is reported at INFO on the sender and counts as delivered.
+
+**Clock drift, as the user now experiences it.** Before discovery: a WARN naming the other machine and the skew. After discovery (an NTP step, a suspend):
+the first copy is rejected and the sender's WARN says "clock mismatch ... enable NTP on both". Below 60 s, newest-copy-wins is still biased towards the
+faster clock and the loser is logged at INFO on the receiver.
+
+**Still silent, deliberately or not yet:** copied passwords are synced (documented in the README, not "fixed": honouring the hints is a feature, not a
+bug). The old README claim that an over-limit copy is logged is now true.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

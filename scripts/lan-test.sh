@@ -138,7 +138,8 @@ cmd_run() {
   echo "  dropped a message from an incompatible peer / peer speaks an OLDER|NEWER protocol -> different builds"
   echo "  could not fetch an announced clipboard item                     -> the announce/fetch path failed"
   echo "No 'peer=' line on the sender -> discovery failed (client isolation / firewall / broadcast dropped)."
-  echo "NOTE: a clock drift beyond 60 s makes discovery fail SILENTLY (known papercut): compare 'date' on both machines."
+  echo "A clock drift beyond 60 s is reported as: 'a peer on this network cannot sync with this node: clock mismatch' (WARN)."
+  echo "A copy the other machine refuses is reported as 'a peer rejected our copy' (WARN) with its reason."
   echo
 
   "$BIN" \

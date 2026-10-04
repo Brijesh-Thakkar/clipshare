@@ -343,6 +343,11 @@ ClipShare includes comprehensive unit tests and an end-to-end (E2E) integration 
 go test -v -race ./...
 ```
 
+The end-to-end suite needs `Xvfb` and `xclip`, and `python3` with PyGObject (GTK 3) for the tests that use a real toolkit
+application (`apt install xclip xvfb python3-gi gir1.2-gtk-3.0`). Without them those tests skip; set `CLIPSHARE_REQUIRE_X11=1` and
+`CLIPSHARE_REQUIRE_GTK=1` to make a missing tool a failure instead (CI does). Opt-in measurements: `CLIPSHARE_MEASURE=1 go test ./test/e2e
+-run Measure -v` (see `docs/MEASUREMENTS.md`). What is and is not tested against real desktop applications: `docs/REAL_APPS.md`.
+
 ### Network-namespace test (needs root)
 
 Loopback tests cannot tell two machines apart (every address is the same host).
@@ -358,7 +363,9 @@ sudo ./scripts/netns-test.sh cleanup                       # only after a killed
 ```
 
 This is **not** a substitute for testing on two real machines (it cannot cover
-Wi-Fi isolation, routers, firewalls or NAT). For that use `scripts/lan-test.sh`.
+Wi-Fi isolation, routers, firewalls or NAT). For that use `scripts/lan-test.sh`, which covers text, images and
+large items (announce/fetch) with PASS/FAIL checks (`./scripts/lan-test.sh matrix` prints the steps). The script itself
+can be checked on one host with `./scripts/lan-test-selfcheck.sh`.
 
 ### systemd service test
 

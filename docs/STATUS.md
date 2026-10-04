@@ -9,7 +9,7 @@ claims against the code, but prose claims are still on trust.
 ## 0. Orientation
 
 ClipShare is a peer-to-peer, **LAN-only** clipboard sync daemon in Go (`github.com/Brijesh-Thakkar/clipshare`).
-Linux/X11 only (data via `xclip`, change events via the pure-Go `jezek/xgb`; also works through XWayland), **text and PNG images**, CGO-free,
+Linux/X11 only (data via `xclip` with a 20 s bound per run, change events via the pure-Go `jezek/xgb`; also works through XWayland), **text and PNG images**, CGO-free,
 Go 1.25+. Security model: **shared password** (everyone holding it is fully trusted); not Noise, not
 per-device identity.
 
@@ -18,7 +18,7 @@ per-device identity.
 one, so the newest branch contains everything:
 
 `main` ← `baseline/m0-verify` ← `hardening/m1-security` ← `feat/m1.5-config` ← `chore/pre-m2-cleanups`
-← `feat/m2-systemd` ← `feat/m2.5-sync-cleanup` (~50 commits ahead of `main`) ← `feat/m2.6-weak-tests` ← **`feat/m3-wire-format`** (current, M3 in progress).
+← `feat/m2-systemd` ← `feat/m2.5-sync-cleanup` (~50 commits ahead of `main`) ← `feat/m2.6-weak-tests` ← `feat/m3-wire-format` ← **`feat/m3.5-verification-debt`** (current).
 
 The owner reviews, merges and pushes. `pkg/ipc/` and `pkg/storage/` exist as **empty, untracked
 directories** (placeholders; `ipc` is the unbuilt M6 prerequisite).
@@ -52,7 +52,8 @@ Data path: XFixes change event (or an `xclip` poll as fallback) → `sync.Engine
 | `pkg/wire` | The only place that joins `clipboard.Item`, the v3 header and the sealed body: `SealItem`/`OpenItem` (copy metadata inside the seal, future copy times and invalid images refused), and `SealRef`/`OpenRef`, `SealFetch`/`OpenFetch`, `SealData`/`SealGone`/`OpenData` for debounced pull (data accepted only if token, format, size and SHA-256 match the ref). The engine and dispatcher stay format-agnostic. |
 | `deployments/systemd/` | `clipshare.service` (**user** unit, `Type=notify`, `LoadCredential=` password, `Restart=on-failure`, `RestartPreventExitStatus=78 243`, sandboxing), `install.sh` (install/uninstall/status; refuses root; requires a 0600 password file; never overwrites it), `systemd-test.sh` (36 checks against the real user manager + private Xvfb + a guard shim that makes touching the real clipboard impossible). |
 | `scripts/` | `lan-test.sh` — two-real-machine smoke test (GATE A), **never run**. `netns-test.sh` — two daemons in network namespaces with a virtual switch + a negative control that builds the pre-fix commit (`d19e27f^`) and must fail on it; needs root; validated only inside a privileged container. |
-| `test/e2e` | Multi-node loopback tests; a **real-daemon process test** (hostile TCP/UDP input, replay, secrets-in-logs, exit codes, journald prefixes, early-copy delivery, sd_notify via a fake socket); install-script tests. |
+| `internal/xtest` | Test-only X11 clients written against the protocol (an ICCCM selection owner that can force or stall INCR, and a requestor that handles it). Used by `pkg/clipboard/x11` and `test/e2e`. |
+| `test/e2e` | GTK 3 tests (`testdata/gtkclip.py`), INCR/stall/unsupported-format/clock-drift daemon tests, opt-in measurements (`CLIPSHARE_MEASURE=1`); multi-node loopback tests; a **real-daemon process test** (hostile TCP/UDP input, replay, secrets-in-logs, exit codes, journald prefixes, early-copy delivery, sd_notify via a fake socket); install-script tests. |
 | CI (`.github/workflows/go.yml`) | gofmt check, vet, build, `-race` tests under `xvfb-run`, linux/amd64 + darwin/arm64 build check (darwin builds but cannot work: X11-only), and a **non-blocking** netns job (unverified on GitHub runners; remove `continue-on-error` after one green run). |
 
 **Wire summary today (v3, BREAKING vs earlier builds):** `[16-byte header][sealed body]` over one TCP connection per message (`docs/WIRE.md`); beacons are signed JSON over UDP broadcast. Coverage snapshot (not a target): cmd 46.0%, clipboard 47.5%,
@@ -73,6 +74,7 @@ transport 86.2%.
 
 | M2.6 weak tests | `m2.6-weak-tests` (`feat/m2.6-weak-tests`) | The six absence-after-sleep tests rewritten around observed events, each shown falsifiable; `transport.Limits.OnFrameError` added so rejected frames are observable; `go test -race -count=20 ./...` stable. |
 
+| M3.5 verification debt | `m3.5-verification-debt` (`feat/m3.5-verification-debt`) | INCR proven with foreign owners/requestors (and a stalled-owner hang fixed), GTK 3 producers/consumers and a clipboard-manager model in the e2e suite, Gate A script extended to images and announce/fetch (plus a one-host self-check), fuzzing 65+ min per target, transfer/CPU measurements, clock-drift behaviour documented. See `DECISIONS.md` "M3.5" and `REAL_APPS.md`. |
 | M3 wire format + images | `m3-wire-format` (`feat/m3-wire-format`) | v3 header with every bit authenticated, version-bound key labels, copy metadata inside the seal, PNG support with validation, XFixes change events (re-copy papercut fixed, idle CPU measured), format-agnostic engine, newest-copy-wins conflict resolution, **debounced pull** (not lazy transfer), two-daemon e2e image/pull tests, netns image scenarios (written, **not run**). Details: `DECISIONS.md` "M3 steps 3-8 and 10" and "M3 step 9", `WIRE.md`. |
 
 **Untouched:** M4 (compression — **GATE C**: show measurements first, owner
@@ -121,6 +123,9 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 - The 17-byte copy-metadata prefix and the ref format are v3 wire content; changing them is a protocol change.
 - Large PNGs are validated but not decoded; decoder bugs in the pasting application are out of scope (`THREAT_MODEL.md`).
 
+**Found in M3.5 (not fixed; details in `DECISIONS.md`)**
+- Clock drift beyond 60 s makes discovery fail **silently** (verified); an over-limit copy is silently not synced (the engine swallows read errors); an image offered only as BMP/JPEG/TIFF is silently ignored; a copied password is synced (password-manager hints not honoured); GTK rewrites CR/LF to LF in text it serves.
+
 **Packaging / process**
 15. `golang.org/x/crypto` is pinned to v0.45.0 because newer releases raise the module's Go minimum to 1.26.
 16. A binary release must ship dependency licence notices (M5).
@@ -136,15 +141,17 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 
 | Not verified | Why / what exists |
 |---|---|
-| **GATE A: real two-machine operation (DEFERRED, no second machine)** | `scripts/lan-test.sh` is ready (generates a throwaway 0600 secret, checks clocks/commit/firewall, `set`/`get` helpers) but has **never run on real hardware**. M1's breaking crypto, the config rewrite and the discovery fix all sit on top of it. **`lan-test.sh` must pass on two real machines before any release tag.** |
+| **GATE A: real two-machine operation (DEFERRED, no second machine)** | `scripts/lan-test.sh` now covers the CURRENT wire format (text, 1 MiB text, ~2 MB PNG via announce/fetch + INCR, inline PNGs, a burst) with SHA-256 PASS/FAIL and a `report` with pass criteria, and `scripts/lan-test-selfcheck.sh` runs its whole matrix on one host (passes). It has **never run on real hardware**. M1's breaking crypto, the config rewrite and the discovery fix all sit on top of it. **`lan-test.sh` must pass on two real machines before any release tag.** |
 | What the netns harness cannot show | Wi-Fi client isolation, real router/AP broadcast handling, consumer firewalls, NAT, MTU/loss, cross-OS interop, real clock skew. It was only run inside a privileged container (never with host `sudo`), and the CI job is unproven on GitHub runners. A stock-image container run is unverified. |
 | Logout/login persistence, reboot | Needs a real session (testing would end the owner's). Manual checklist is in the README. |
 | Other desktops / compositors | Only GNOME-on-Wayland/XWayland (Ubuntu) was ever the environment; the daemon was exercised against a **private Xvfb** and a stub `xclip`, never against real apps on the real desktop clipboard. Pure-Xorg, KDE, sway, i3, and native-Wayland apps are untested. |
 | Mount-namespace sandboxing | `ProtectSystem`, `ProtectHome`, `ProtectProc`, `ProcSubset`, `ProtectHostname`, `ProtectKernelTunables`, `ProtectControlGroups` are **accepted but silently ignored** by this machine's user manager (AppArmor blocks user namespaces). Not verified as enforced anywhere; a `bwrap` emulation shows the daemon only needs read access. Seccomp/NNP directives **are** verified enforced. |
 | systemd versions | Tested on 259 only; the "≥ 250" claim for `LoadCredential=`/`%d` in user units is from documentation, not tested. |
-| Performance | Measured once on one machine (i5-13420H, Xvfb) in `docs/MEASUREMENTS.md`: polling tick cost, image read cost, idle CPU/RSS for events vs polling. Not measured: transfer latency of large images over a real LAN, debounced-pull behaviour on slow links, real application load, Argon2id on low-end hardware. |
-| Scenarios 3-4 of the netns harness | Written for M3 (images, debounced pull between namespaces) but never run: no root here. Run `sudo ./scripts/netns-test.sh --negative-control`. |
-| Real X applications | Images were exercised with xclip as both producer and consumer on private Xvfb displays; never with browsers, image editors or a real desktop clipboard manager. |
+| Performance | Measured on one machine (i5-13420H, Xvfb, loopback) in `docs/MEASUREMENTS.md`: polling tick cost, idle CPU/RSS, large-image transfer latency inline and via announce/fetch, CPU of events vs polling under activity. **Not measured:** real LAN/Wi-Fi bandwidth and latency, behaviour on slow links, real-application load, Argon2id on low-end hardware. |
+| Scenarios 3-4 of the netns harness | Written for M3 (images, debounced pull between namespaces); their logic was validated on one host with a shim for `ip netns exec` (all 7 checks pass in pull and inline mode), but the harness has **never run as root with real namespaces**. The owner is running `sudo ./scripts/netns-test.sh --negative-control` (28 PASS lines expected without the control, 30 with it). |
+| Real X applications | **Partly closed in M3.5:** GTK 3 (PyGObject) as producer and consumer, a manager-like program, and foreign INCR owners/requestors are automated. **Still unverified:** Qt applications, Firefox/Chromium, LibreOffice, a real clipboard-manager daemon, real screenshots, any Wayland-native client. Manual checklist: `docs/REAL_APPS.md`. |
+| INCR with a real browser/Qt application | INCR itself is proven with a forced foreign owner and with GTK; a browser's or Qt's own INCR behaviour is not. |
+| Fuzzing | Closed to the extent of 65 minutes per target (and a 125-minute second round, see `DECISIONS.md`), no findings. Not closed: nothing fuzzes the transport or the daemon end to end, and corpora are not committed. |
 
 ## 5. Standing project rules
 
@@ -210,7 +217,7 @@ genuinely lazy transfer (option (d)), a Wayland backend, extending `lan-test.sh`
 ## 7. Cold-start checklist for the next session
 
 ```bash
-git log --oneline -5 && git tag -l && git status --short        # expect clean, branch feat/m3-wire-format
+git log --oneline -5 && git tag -l && git status --short        # expect clean, branch feat/m3.5-verification-debt
 go build ./... && go vet ./... && gofmt -l . && go test -count=1 -race ./...
 go test -race -count=20 ./pkg/sync/...                          # must be stable
 ./deployments/systemd/systemd-test.sh                           # real systemd + Xvfb (needs a built bin/clipshare)

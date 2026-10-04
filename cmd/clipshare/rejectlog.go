@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 )
 
@@ -97,5 +98,46 @@ func newIncompatibleBeaconLogger(interval time.Duration) func(host, reason strin
 
 		slog.Warn("a peer on this network cannot sync with this node",
 			"peer", host, "reason", reason, "action", "upgrade all ClipShare peers to the same version")
+	}
+}
+
+// newUnusableBeaconLogger returns the discovery callback for beacons that parse but cannot be used: an authentic one
+// whose clock is outside the freshness window, or one that fails authentication (usually a different password on the
+// other machine). This daemon has no UI, so a log line is the only way the operator can learn why two machines never
+// find each other. One line per host and kind per interval, bounded in memory, never containing anything but the
+// source address and the reason.
+func newUnusableBeaconLogger(interval time.Duration) func(host string, kind discovery.UnusableKind, detail string) {
+	type key struct {
+		host string
+		kind discovery.UnusableKind
+	}
+	var (
+		mu   sync.Mutex
+		last = map[key]time.Time{}
+	)
+
+	return func(host string, kind discovery.UnusableKind, detail string) {
+		mu.Lock()
+		now := time.Now()
+		k := key{host, kind}
+		if t, ok := last[k]; ok && now.Sub(t) < interval {
+			mu.Unlock()
+			return
+		}
+		if len(last) >= 64 { // bounded: forget everything rather than grow
+			last = map[key]time.Time{}
+		}
+		last[k] = now
+		mu.Unlock()
+
+		switch kind {
+		case discovery.KindClockSkew:
+			slog.Warn("a peer on this network cannot sync with this node: clock mismatch",
+				"peer", host, "reason", detail, "action", "correct the clock on one of the machines (enable NTP)")
+		case discovery.KindBadAuth:
+			slog.Warn("a discovery message from this network failed authentication and was ignored",
+				"peer", host, "likely_cause", "the other machine uses a different password",
+				"also_possible", "another program or a stranger is sending to the discovery port")
+		}
 	}
 }

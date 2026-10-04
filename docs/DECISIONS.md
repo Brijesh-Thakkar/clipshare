@@ -1465,6 +1465,21 @@ probe COULD NOT RUN (xprobe missing or failing): reported as "could not be fully
 distinct numbers stand, and the scenario continues with a WARN; (3) verified. When a scenario aborts before starting daemons, the FAIL line says so
 and the empty logs are labelled ("no daemon was started in this scenario") instead of looking like daemons that failed to log.
 
+## 2026-10-04 — M3.5 closed: netns scenarios 3/4 verified; what the chase taught
+
+The owner's run on real root namespaces: scenarios 1-4 and the negative control all pass (7/7 on 3 and 4, isolation verified over the daemon's own route,
+no fallback warning). Images, debounced pull and inline work across separate network stacks and separate X servers, both directions, PNGs byte-identical.
+**This is still NOT Gate A**: two namespaces on one kernel are not two machines (no Wi-Fi isolation, routers, firewalls, NAT, loss, other OSes, or a real desktop).
+
+**Scenarios 3/4 were never a daemon bug.** They were two stacked harness defects: a shared X socket FILE (network namespaces do not isolate the filesystem), then an
+isolation check that could not see namespaced unix sockets. **But chasing them produced three real production fixes**: the read/apply race (`447db03`), the second
+read-outside-lock instance (`c2af933`) and the missing self-delivery check. Lesson: **a failing integration test is worth debugging properly even when the fault turns
+out to be in the test, because the investigation path crosses real code.** (And the first of those fixes came from reading logs of a PASSING scenario.)
+
+**General principle (from the ss-versus-xprobe decision): verify what the system actually does rather than inferring it from the outside.** `ss` and /proc infer who
+owns a socket; `xprobe` exercises the same connection route the daemon uses. Prefer a probe that takes the production path over an inspection that reasons about it, and
+test every check inside the environment it guards, not beside it.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

@@ -8,6 +8,7 @@
 #                                             # d19e27f) and prove this harness fails on it, i.e. that
 #                                             # the test can actually fail. Set OLD_BIN=/path to use a
 #                                             # prebuilt pre-fix binary instead of building from git.
+#   sudo ONLY=3,4 ./scripts/netns-test.sh     # run only some scenarios (1 2 3 4 control)
 #   sudo ./scripts/netns-test.sh cleanup      # remove leftovers from a killed run
 #
 # REQUIRES ROOT (network namespaces need CAP_SYS_ADMIN/CAP_NET_ADMIN). It never
@@ -49,6 +50,30 @@ FAILURES=0
 log()  { printf '%s\n' "$*"; }
 pass() { printf '  PASS  %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; FAILURES=$((FAILURES + 1)); }
+
+# Every scenario's daemon logs are saved under its own label, and only the logs of scenarios that FAILED are
+# printed at the end, each under its own heading. (An earlier version printed whatever A.log/B.log held last, which
+# was always the negative control's output: a pre-fix daemon looping to itself is what that scenario is MEANT
+# to produce, and it was mistaken for the failure.)
+SCEN_FAILED=()
+keep_logs() { # <label>: copy the current A.log/B.log (and diag, if any) under this scenario's name
+  local safe; safe="$(printf '%s' "$1" | tr -c 'A-Za-z0-9' '_')"
+  mkdir -p "$TMP/logs"
+  cp "$TMP/A.log" "$TMP/logs/${safe}.A.log" 2>/dev/null || true
+  cp "$TMP/B.log" "$TMP/logs/${safe}.B.log" 2>/dev/null || true
+  [ -f "$TMP/diag.txt" ] && mv "$TMP/diag.txt" "$TMP/logs/${safe}.diag.txt"
+  : > "$TMP/A.log"; : > "$TMP/B.log"
+  printf '%s' "$safe"
+}
+
+# run_scenario <label> <function> [args...]: run it, save its logs, remember if it failed.
+run_scenario() {
+  local label="$1" fn="$2" before="$FAILURES" safe; shift 2
+  case ",${ONLY:-}," in ",,") ;; *",${label%%[: ]*},"*) ;; *) return 0 ;; esac
+  "$fn" "$@"
+  safe="$(keep_logs "$label")"
+  if [ "$FAILURES" -gt "$before" ]; then SCEN_FAILED+=("$label|$safe"); fi
+}
 
 need_root() {
   if [ "$(id -u)" -ne 0 ]; then
@@ -240,7 +265,22 @@ scenario_new() {
     sumB="$(get_clip B | sha256sum | cut -d' ' -f1)"
     [ "$sumB" = "$sumA" ] && break
   done
-  if [ "$sumA" = "$sumB" ]; then pass "1 MiB item arrived intact (sha256 match)"; else fail "1 MiB item did not arrive intact"; fi
+  if [ "$sumA" = "$sumB" ]; then
+    pass "1 MiB item arrived intact (sha256 match)"
+  else
+    # Say WHICH failure it was: they point at different bugs.
+    local want_len got_len got_head
+    want_len="$(printf '%s' "$big" | wc -c)"; got_len="$(get_clip B | wc -c)"
+    got_head="$(get_clip B | head -c 9)"
+    case "$got_head" in
+      tok-*)  fail "1 MiB item NEVER ARRIVED: B still holds a short test token (${got_len} bytes); the item was lost, superseded or skipped (see B.log: 'skipped an announced clipboard item')" ;;
+      "")     fail "1 MiB item NEVER ARRIVED: B's clipboard is empty" ;;
+      *)
+        if [ "$got_len" -lt "$want_len" ]; then fail "1 MiB item arrived TRUNCATED: B holds ${got_len} of ${want_len} bytes"
+        elif [ "$got_len" -eq "$want_len" ]; then fail "1 MiB item arrived with the right length (${want_len} bytes) but a HASH MISMATCH: corrupted content"
+        else fail "1 MiB item arrived LONGER than sent: B holds ${got_len} bytes, expected ${want_len}"; fi ;;
+    esac
+  fi
 
   stop_daemons
 }
@@ -356,6 +396,29 @@ xtransfer() {
   return 1
 }
 
+# diagnose_images: facts about the X servers and daemons that explain "text never crossed" (no clipboard content).
+diagnose_images() {
+  {
+    echo "id: $(id -un) uid=$(id -u); sudo-user=${SUDO_USER:-none}"
+    echo "tools: $(command -v Xvfb || echo 'Xvfb MISSING') $(command -v xclip || echo 'xclip MISSING')"
+    echo "DISP_A=${DISP_A:-unset} DISP_B=${DISP_B:-unset}"
+    echo "X sockets: $(ls /tmp/.X11-unix 2>&1 | tr '\n' ' ')"
+    local ns d name
+    for pair in "$NS_A:${DISP_A:-}:A" "$NS_B:${DISP_B:-}:B"; do
+      ns="${pair%%:*}"; d="${pair#*:}"; name="${d##*:}"; d="${d%:*}"
+      echo "-- node $name ($ns) display '$d'"
+      echo "   processes in the namespace: $(ip netns pids "$ns" 2>/dev/null | while read -r p; do printf '%s(%s) ' "$p" "$(cut -d' ' -f1 </proc/$p/comm 2>/dev/null)"; done)"
+      echo "   TARGETS query: $(ip netns exec "$ns" env "DISPLAY=$d" timeout 5 xclip -selection clipboard -t TARGETS -o 2>&1 | head -3 | tr '\n' '|')"
+      # (xclip -i forks and keeps its stdout open: its output must not feed a command substitution.)
+      printf probe | ip netns exec "$ns" env "DISPLAY=$d" timeout 5 xclip -selection clipboard -i >/dev/null 2>&1
+      echo "   write+read round trip: wrote 'probe', read back '$(ip netns exec "$ns" env "DISPLAY=$d" timeout 5 xclip -selection clipboard -o 2>&1 | head -c 40)'"
+    done
+    echo "-- first lines of each daemon log"
+    head -8 "$TMP/A.log" 2>/dev/null | sed 's/^/   A: /'
+    head -8 "$TMP/B.log" 2>/dev/null | sed 's/^/   B: /'
+  } > "$TMP/diag.txt" 2>&1
+}
+
 scenario_images() {
   local title="$1" threshold="$2" expect_fetch="$3"
   log
@@ -367,14 +430,14 @@ scenario_images() {
   fi
 
   : > "$TMP/A.log"; : > "$TMP/B.log"
-  start_xvfb "$NS_A" A || { fail "no X server in A"; return; }
-  start_xvfb "$NS_B" B || { fail "no X server in B"; return; }
+  start_xvfb "$NS_A" A || { fail "no X server in A"; stop_daemons; return; }
+  start_xvfb "$NS_B" B || { fail "no X server in B"; stop_daemons; return; }
   start_daemon_x11 "$NS_A" A "255.255.255.255:${UDP_PORT}" "$DISP_A" -pull-threshold "$threshold" -pull-settle 500ms
   start_daemon_x11 "$NS_B" B "255.255.255.255:${UDP_PORT}" "$DISP_B" -pull-threshold "$threshold" -pull-settle 500ms
   wait_listening A; wait_listening B
 
-  if xtransfer "$NS_A" "$DISP_A" "$NS_B" "$DISP_B"; then pass "text A -> B (discovery worked)"; else fail "text never crossed A -> B"; stop_daemons; return; fi
-  if xtransfer "$NS_B" "$DISP_B" "$NS_A" "$DISP_A"; then pass "text B -> A"; else fail "text never crossed B -> A"; stop_daemons; return; fi
+  if xtransfer "$NS_A" "$DISP_A" "$NS_B" "$DISP_B"; then pass "text A -> B (discovery worked)"; else fail "text never crossed A -> B"; diagnose_images; stop_daemons; return; fi
+  if xtransfer "$NS_B" "$DISP_B" "$NS_A" "$DISP_A"; then pass "text B -> A"; else fail "text never crossed B -> A"; diagnose_images; stop_daemons; return; fi
 
   local png1 png2 sum1 sum2
   png1="$TMP/png1.png"; png2="$TMP/png2.png"
@@ -403,6 +466,28 @@ scenario_images() {
   if grep -q 'level=WARN' "$TMP/A.log" "$TMP/B.log"; then fail "unexpected WARN lines:"; grep -h 'level=WARN' "$TMP/A.log" "$TMP/B.log" | head -5; else pass "no WARN/ERROR lines on either node"; fi
 
   stop_daemons
+}
+
+print_failure_report() {
+  log "${FAILURES} CHECK(S) FAILED, in: $(printf '%s; ' "${SCEN_FAILED[@]%%|*}")"
+  log "Daemon logs of the FAILED scenarios only, each under its own heading (no clipboard content is ever logged)."
+  log "(The negative control's logs are never printed as a failure unless the control itself failed: a pre-fix"
+  log " daemon sending to ':9090', i.e. to itself, with the other node silent, is what that scenario EXPECTS.)"
+  local entry label safe f
+  for entry in "${SCEN_FAILED[@]}"; do
+    label="${entry%%|*}"; safe="${entry##*|}"
+    log
+    log "################ scenario: ${label} (FAILED) ################"
+    [ "$label" = control ] && log "(negative control: normally this scenario's daemon output is the EXPECTED failure; it is shown because a check of the control itself failed)"
+    for f in diag A B; do
+      case "$f" in
+        diag) [ -f "$TMP/logs/${safe}.diag.txt" ] && { log "--- diagnostics"; cat "$TMP/logs/${safe}.diag.txt"; } ;;
+        *) log "--- ${f}.log (last 25 lines)"; tail -25 "$TMP/logs/${safe}.${f}.log" 2>/dev/null || true ;;
+      esac
+    done
+  done
+  log
+  log "To re-run only some scenarios: sudo ONLY=3,4 ./scripts/netns-test.sh"
 }
 
 # --------------------------------------------------------------------- main --
@@ -439,13 +524,13 @@ main() {
   log "topology ok: $IP_A and $IP_B reach each other across the bridge"
 
   # 1. Realistic default: limited broadcast.
-  scenario_new "scenario 1: default limited broadcast" "255.255.255.255:${UDP_PORT}"
+  run_scenario "1" scenario_new "scenario 1: default limited broadcast" "255.255.255.255:${UDP_PORT}"
   # 2. The documented fallback: subnet-directed broadcast.
-  scenario_new "scenario 2: subnet-directed broadcast" "${SUBNET_BCAST}:${UDP_PORT}"
+  run_scenario "2" scenario_new "scenario 2: subnet-directed broadcast" "${SUBNET_BCAST}:${UDP_PORT}"
   # 3 and 4. Images and large text between two X servers: announced and fetched, then inline.
-  scenario_images "scenario 3: images and large text, debounced pull (threshold 50 bytes)" 50 yes
-  scenario_images "scenario 4: images and large text, inline (debounced pull disabled)" 0 no
-  [ "$with_control" -eq 1 ] && scenario_negative_control
+  run_scenario "3" scenario_images "scenario 3: images and large text, debounced pull (threshold 50 bytes)" 50 yes
+  run_scenario "4" scenario_images "scenario 4: images and large text, inline (debounced pull disabled)" 0 no
+  [ "$with_control" -eq 1 ] && run_scenario "control" scenario_negative_control
 
   log
   if [ "$FAILURES" -eq 0 ]; then
@@ -454,8 +539,7 @@ main() {
     log "before any release tag."
     exit 0
   fi
-  log "${FAILURES} CHECK(S) FAILED. Daemon logs (no clipboard content is ever logged):"
-  for n in A B; do log "--- $n.log (last 15 lines)"; tail -15 "$TMP/$n.log" || true; done
+  print_failure_report
   exit 1
 }
 

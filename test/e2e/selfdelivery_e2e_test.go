@@ -67,3 +67,44 @@ func TestADaemonRefusesAMessageCarryingItsOwnSenderLabel(t *testing.T) {
 		return a.clip() == "an item from a different node"
 	})
 }
+
+// A sender configured with a larger max-payload-size than this node's used to be dropped at the receiver as an "invalid
+// frame" at DEBUG: from the sender's side the copy was delivered, and nobody ever saw why it never appeared. It is now a
+// WARN naming the likely cause.
+func TestAMessageLargerThanTheNodeAcceptsIsReported(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+	tcp2, udp2 := freeTCPPort(t), freeUDPPort(t)
+	b := startLoopbackNodeFlags(t, bin, dir, "b", tcp2, udp2, freeUDPPort(t), "-max-payload-size", "1000")
+
+	cipher, err := clipcrypto.NewCipher(daemonPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := wire.SealItem(cipher, clipcrypto.SenderID{9, 9, 9, 9, 9, 9, 9, 9},
+		clipboard.Item{Data: []byte(strings.Repeat("x", 20000)), Format: clipboard.FormatText}, wire.CopyNow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := transport.Send(context.Background(), "127.0.0.1:"+strconv.Itoa(tcp2), msg); err != nil {
+		t.Fatal(err)
+	}
+
+	eventually(t, "the daemon to report the oversized message", 10*time.Second, func() bool {
+		return strings.Contains(b.logs.String(), "larger than this node accepts")
+	})
+	var line string
+	for _, l := range strings.Split(b.logs.String(), "\n") {
+		if strings.Contains(l, "larger than this node accepts") {
+			line = l
+		}
+	}
+	for _, want := range []string{"level=WARN", "max-payload-size"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("the report lacks %q: %s", want, line)
+		}
+	}
+}

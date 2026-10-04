@@ -43,6 +43,10 @@ type Dispatcher struct {
 	mu   sync.Mutex
 	held *heldItem
 
+	// lastHoldNotice is when the user was last told a copy is being held, so that a run of copies in one episode
+	// (no peer found yet) produces one line rather than one per copy.
+	lastHoldNotice time.Time
+
 	wake chan struct{}
 }
 
@@ -94,6 +98,14 @@ func (d *Dispatcher) attempt(ctx context.Context, item clipboard.Item, meta Meta
 	}
 	slog.Debug("holding clipboard item until a peer is reachable",
 		"bytes", len(item.Data), "peers_known", len(peers), "ttl", d.ttl)
+
+	// The user's only feedback channel is the log: say once per episode that the copy has not reached anyone yet.
+	if now := d.now(); d.lastHoldNotice.IsZero() || now.Sub(d.lastHoldNotice) >= d.ttl {
+		d.lastHoldNotice = now
+		slog.Info("no peer is reachable yet; holding the copy and sending it when one appears",
+			"peers_known", len(peers), "hold_for", d.ttl.String(),
+			"hint", "start ClipShare with the same password on another machine on this network")
+	}
 }
 
 // PeerAppeared tells the dispatcher that a new peer address is known. It never
@@ -130,8 +142,10 @@ func (d *Dispatcher) Flush(ctx context.Context) bool {
 
 	if age := d.now().Sub(h.at); age > d.ttl {
 		d.held = nil
-		slog.Debug("dropped undelivered clipboard item: no peer appeared in time",
-			"bytes", len(h.item.Data), "age", age.Round(time.Second), "ttl", d.ttl)
+		// The copy never reached anyone: this was a DEBUG line, invisible at the default level.
+		slog.Warn("a copy was not delivered: no peer appeared in time",
+			"bytes", len(h.item.Data), "waited", age.Round(time.Second).String(), "limit", d.ttl.String(),
+			"check", "are the other machines running, on this network, with the same password and clocks within 60 s?")
 		return false
 	}
 

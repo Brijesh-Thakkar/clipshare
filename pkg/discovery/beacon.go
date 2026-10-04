@@ -182,6 +182,10 @@ const (
 	// KindBadAuth: the beacon is well-formed but does not verify. The usual cause is a different password on the
 	// other machine; it can also be another program or a stranger, which is why the daemon throttles the report.
 	KindBadAuth
+
+	// KindPeerTableFull: an authentic peer was not added because MaxPeers peers are already known. It will not receive
+	// this node's copies until another peer expires.
+	KindPeerTableFull
 )
 
 // SetOnUnusable registers the callback for UnusableKind reports. Call before Start.
@@ -491,9 +495,13 @@ func (r *Registry) registerBeacon(beacon Beacon) {
 		return
 	}
 
-	peer, isNew := r.insertPeer(beacon)
+	peer, isNew, full := r.insertPeer(beacon)
 
 	// Notify OUTSIDE the lock: the callback may call back into the registry.
+	if full && r.onUnusable != nil {
+		r.onUnusable(hostOf(beacon.Addr), KindPeerTableFull, fmt.Sprintf("%d peers are already known", MaxPeers))
+	}
+
 	if isNew && r.onNewPeer != nil {
 		r.onNewPeer(peer)
 	}
@@ -502,7 +510,7 @@ func (r *Registry) registerBeacon(beacon Beacon) {
 // insertPeer records the beacon and reports whether its address is new to the
 // registry. When the table is full and the beacon would add a peer, nothing is
 // stored and isNew is false.
-func (r *Registry) insertPeer(beacon Beacon) (peer Peer, isNew bool) {
+func (r *Registry) insertPeer(beacon Beacon) (peer Peer, isNew, full bool) {
 	now := time.Now()
 
 	r.mu.Lock()
@@ -523,7 +531,7 @@ func (r *Registry) insertPeer(beacon Beacon) (peer Peer, isNew bool) {
 
 	existing, known := r.peers[beacon.ID]
 	if !known && !replaced && len(r.peers) >= MaxPeers {
-		return Peer{}, false
+		return Peer{}, false, true
 	}
 
 	peer = Peer{ID: beacon.ID, Addr: beacon.Addr, LastSeen: now}
@@ -532,7 +540,15 @@ func (r *Registry) insertPeer(beacon Beacon) (peer Peer, isNew bool) {
 	// New if we have not seen this id at this address; a changed address for a
 	// known id counts too.
 	isNew = replaced || !known || existing.Addr != beacon.Addr
-	return peer, isNew
+	return peer, isNew, false
+}
+
+// hostOf returns the host part of an address, or the address itself.
+func hostOf(addr string) string {
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return h
+	}
+	return addr
 }
 
 func (r *Registry) sweepLoop(ctx context.Context) {

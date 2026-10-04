@@ -371,7 +371,7 @@ func (e *Engine) handleEvent(ctx context.Context, onLocalChange func(item clipbo
 	// A read that raced with a remote apply is stale: read again (a few times) rather than report it.
 	for attempt := 0; ; attempt++ {
 		if attempt == 3 {
-			slog.Debug("clipboard kept changing under the watcher; waiting for the next event")
+			slog.Info("a clipboard change was skipped: the clipboard kept changing while it was being read; the next change will be picked up")
 			return
 		}
 

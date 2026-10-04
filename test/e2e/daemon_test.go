@@ -583,6 +583,17 @@ func startLoopbackNodeEnv(t *testing.T, bin, dir, name string, tcp, udp, peerUDP
 // startLoopbackNodeLevel is startLoopbackNode with an explicit -log-level.
 func startLoopbackNodeLevel(t *testing.T, bin, dir, name, level string, tcp, udp, peerUDP int, extraEnv ...string) *loopbackNode {
 	t.Helper()
+	return startLoopbackNodeWith(t, bin, dir, name, level, nil, tcp, udp, peerUDP, extraEnv...)
+}
+
+// startLoopbackNodeFlags is startLoopbackNode with extra daemon flags.
+func startLoopbackNodeFlags(t *testing.T, bin, dir, name string, tcp, udp, peerUDP int, flags ...string) *loopbackNode {
+	t.Helper()
+	return startLoopbackNodeWith(t, bin, dir, name, "debug", flags, tcp, udp, peerUDP)
+}
+
+func startLoopbackNodeWith(t *testing.T, bin, dir, name, level string, flags []string, tcp, udp, peerUDP int, extraEnv ...string) *loopbackNode {
+	t.Helper()
 
 	binDir := filepath.Join(dir, name+"-bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -598,12 +609,13 @@ func startLoopbackNodeLevel(t *testing.T, bin, dir, name, level string, tcp, udp
 	}
 
 	n := &loopbackNode{clipFile: filepath.Join(dir, name+"-clip"), logs: &lockedBuffer{}}
-	n.cmd = exec.Command(bin,
+	args := []string{
 		"-listen", fmt.Sprintf("127.0.0.1:%d", tcp),
 		"-bcast-listen", fmt.Sprintf("127.0.0.1:%d", udp),
 		"-bcast", fmt.Sprintf("127.0.0.1:%d", peerUDP),
 		"-password-file", pw, "-interval", "50ms", "-log-level", level,
-	)
+	}
+	n.cmd = exec.Command(bin, append(args, flags...)...)
 	n.cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "DISPLAY=:fake", "FAKE_CLIP_FILE="+n.clipFile)
 	n.cmd.Env = append(n.cmd.Env, extraEnv...)
 	n.cmd.Stdout, n.cmd.Stderr = n.logs, n.logs

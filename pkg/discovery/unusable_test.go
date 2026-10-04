@@ -107,3 +107,23 @@ func TestMalformedBeaconsAreNotReported(t *testing.T) {
 		t.Fatalf("reported noise: %v", got)
 	}
 }
+
+// A genuine peer that cannot be added because the table is full will never receive this node's copies. The node used to
+// refuse it in silence.
+func TestAPeerRefusedBecauseTheTableIsFullIsReported(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	r, u := registryWithUnusable(t, now)
+	for i := 0; i < MaxPeers; i++ {
+		r.registerBeacon(Beacon{ID: "p" + string(rune('A'+i/26)) + string(rune('a'+i%26)), Addr: "10.1.0." + itoa(int64(i+1)) + ":9090"})
+	}
+	if len(r.Peers()) != MaxPeers {
+		t.Fatalf("setup: %d peers", len(r.Peers()))
+	}
+
+	r.registerBeaconFrom(signed(authFor(t, "shared"), "one-too-many", ":9090", now), lanSrc)
+
+	got, kinds := u.snapshot()
+	if len(r.Peers()) != MaxPeers || len(got) != 1 || kinds[0] != KindPeerTableFull {
+		t.Fatalf("peers=%d reports=%v %v", len(r.Peers()), got, kinds)
+	}
+}

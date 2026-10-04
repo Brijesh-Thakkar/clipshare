@@ -55,7 +55,29 @@ func newFrameErrorLogger(interval time.Duration) func(net.Addr, error) {
 		suppressed atomic.Int64
 	)
 
+	var (
+		bigLast       atomic.Int64
+		bigSuppressed atomic.Int64
+	)
+
 	return func(remote net.Addr, err error) {
+		if errors.Is(err, protocol.ErrPayloadTooLarge) {
+			// A frame over this node's limit is dropped before it is read, so it cannot be authenticated; but a peer that
+			// is configured with a larger max-payload-size sends exactly this, and from ITS side the copy was delivered.
+			// Debug-level was a silent discard of a legitimate copy.
+			now := time.Now().UnixNano()
+			last := bigLast.Load()
+			if now-last < int64(interval) || !bigLast.CompareAndSwap(last, now) {
+				bigSuppressed.Add(1)
+				return
+			}
+			slog.Warn("a message was dropped: it is larger than this node accepts",
+				"remote", remote.String(), "reason", err, "similar_suppressed", bigSuppressed.Swap(0),
+				"likely_cause", "the sending machine's max-payload-size is larger than this machine's",
+				"action", "give every machine the same -max-payload-size")
+			return
+		}
+
 		if !errors.Is(err, protocol.ErrLegacyFrame) && !errors.Is(err, protocol.ErrUnsupportedVersion) {
 			slog.Debug("dropped invalid frame", "remote", remote.String(), "reason", err)
 			return
@@ -135,6 +157,9 @@ func newUnusableBeaconLogger(interval time.Duration) func(host string, kind disc
 		case discovery.KindClockSkew:
 			slog.Warn("a peer on this network cannot sync with this node: clock mismatch",
 				"peer", host, "reason", detail, "action", "correct the clock on one of the machines (enable NTP)")
+		case discovery.KindPeerTableFull:
+			slog.Warn("a peer was not added: the peer table is full and its copies will not be sent to it",
+				"peer", host, "detail", detail, "action", "stop unused ClipShare instances on this network")
 		case discovery.KindBadAuth:
 			slog.Warn("a discovery message from this network failed authentication and was ignored",
 				"peer", host, "likely_cause", "the other machine uses a different password",

@@ -58,8 +58,9 @@ and after EACH action below look at the receiving machine's daemon log (`./scrip
    capture the log and the manager's name.
 8. **Password manager** (KeePassXC, Bitwarden): copy a password; it WILL be sent to the peer (the daemon does not honour
    the "do not record" hint). Confirm, and decide whether you can live with it.
-9. **Large copy**: copy 10+ MB of text (`seq 1 2000000 | xclip -selection clipboard`): refused with a log line mentioning max-payload-size,
-   nothing else breaks, and the next copy still works.
+9. **Large copy**: copy more than `max-payload-size` (default about 10 MB; e.g. a 4K screenshot, or `seq 1 2000000 | xclip -selection clipboard`):
+   it is NOT synced and, today, **nothing is logged** (the engine swallows clipboard read errors; papercut, see DECISIONS.md). Check that
+   the next, smaller copy still works.
 10. **Wayland session** (GNOME on Wayland, KDE, sway): copy from a *native* Wayland application (GNOME Text Editor) and from an
     XWayland application (xterm, Chromium with `--ozone-platform=x11`): record which reach the daemon at all.
 
@@ -73,3 +74,5 @@ cases (the GTK program in `test/e2e/testdata/gtkclip.py` is the template for mod
   A future change could log once at INFO ("the clipboard holds only image/bmp, which ClipShare cannot carry") or convert to PNG.
 - GTK normalises CR/CRLF to LF in text it serves (not ours, but visible end to end).
 - A copied password is synced like any other text (no honouring of password-manager hints).
+- A copy larger than `max-payload-size` is silently not synced (verified with a real daemon: no log line at debug level). Large
+  screenshots (4K PNG, 10+ MB) hit this.

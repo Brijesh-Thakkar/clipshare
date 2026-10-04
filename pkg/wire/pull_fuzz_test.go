@@ -20,7 +20,7 @@ func FuzzOpenPullMessages(f *testing.F) {
 	f.Add(uint8(0), good[:len(good)-1], uint8(1))
 
 	f.Fuzz(func(t *testing.T, kind uint8, plaintext []byte, format uint8) {
-		types := []protocol.MessageType{protocol.TypeRef, protocol.TypeFetch, protocol.TypeData}
+		types := []protocol.MessageType{protocol.TypeRef, protocol.TypeFetch, protocol.TypeData, protocol.TypeAck}
 		typ := types[int(kind)%len(types)]
 		fm := protocol.FormatID(format % 4)
 
@@ -36,6 +36,10 @@ func FuzzOpenPullMessages(f *testing.F) {
 			_, _, _ = OpenRef(rx, m)
 		case protocol.TypeFetch:
 			_, _, _ = OpenFetch(rx, m)
+		case protocol.TypeAck:
+			if a, _, err := OpenAck(rx, m); err == nil && (len(a.Detail) > MaxAckDetail || a.Status > AckRejected || a.Code > CodeOther) {
+				t.Fatalf("accepted an out-of-range ack: %+v", a)
+			}
 		case protocol.TypeData:
 			ref := sampleRef(textItem(plaintext))
 			item, err := OpenData(rx, m, ref)

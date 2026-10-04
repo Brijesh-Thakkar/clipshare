@@ -55,6 +55,12 @@ func newSender(seal sealFunc, deliver messageSender) syncengine.SendFunc {
 				start := time.Now()
 
 				if err := deliver(ctx, addr, msg); err != nil {
+					if pr, ok := asRejection(err); ok {
+						// The peer got the copy and REFUSED it. From this side the send used to look successful.
+						slog.Warn("a peer rejected our copy", "peer", addr, "reason", pr.ack.Detail,
+							"kind", ackCodeName(pr.ack.Code), "hint", hintFor(pr.ack.Code))
+						return
+					}
 					// A peer may be temporarily unavailable; keep going.
 					if ctx.Err() == nil {
 						slog.Warn("failed to send clipboard", "peer", addr, "err", err)

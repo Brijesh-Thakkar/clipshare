@@ -232,7 +232,7 @@ func TestFormatRegistryIsStable(t *testing.T) {
 	if FormatNone != 0 || FormatText != 1 || FormatPNG != 2 || FormatHTML != 3 {
 		t.Fatal("format ids changed")
 	}
-	if TypeClip != 1 || TypeRef != 2 || TypeFetch != 3 || TypeData != 4 {
+	if TypeClip != 1 || TypeRef != 2 || TypeFetch != 3 || TypeData != 4 || TypeAck != 5 {
 		t.Fatal("message type ids changed")
 	}
 	if !FormatText.Implemented() || !FormatPNG.Implemented() || FormatHTML.Implemented() || FormatNone.Implemented() {

@@ -75,18 +75,28 @@ func (s *pullService) handle(ctx context.Context, remote net.Addr, msg protocol.
 		ref, from, err := wire.OpenRef(s.cph, msg)
 		if err != nil {
 			reject(err)
+			if a, ok := rejectionAck(err); ok {
+				sendAck(s.cph, s.self, reply, a)
+			}
 			return true
+		}
+		nack := func(code wire.AckCode, why string) {
+			sendAck(s.cph, s.self, reply, wire.Ack{Status: wire.AckRejected, Code: code, Detail: why})
 		}
 		if from == s.self {
 			reject(selfDeliveryReason)
+			nack(wire.CodeSelf, selfDeliveryReason)
 			return true
 		}
 		if ref.Size > uint64(s.maxContent) {
-			reject(fmt.Sprintf("announced item of %d bytes exceeds max-payload-size %d", ref.Size, s.maxContent))
+			why := fmt.Sprintf("announced item of %d bytes exceeds max-payload-size %d", ref.Size, s.maxContent)
+			reject(why)
+			nack(wire.CodeTooLarge, why)
 			return true
 		}
 		if err := checkAnnounced(ref); err != nil {
 			reject(err)
+			nack(wire.CodeUnsupported, err.Error())
 			return true
 		}
 		host, _, err := net.SplitHostPort(remote.String())
@@ -99,6 +109,7 @@ func (s *pullService) handle(ctx context.Context, remote net.Addr, msg protocol.
 			From: from,
 			Addr: net.JoinHostPort(host, strconv.Itoa(int(ref.Port))),
 		})
+		sendAck(s.cph, s.self, reply, wire.Ack{Status: wire.AckApplied})
 
 	case protocol.TypeFetch:
 		token, from, err := wire.OpenFetch(s.cph, msg)

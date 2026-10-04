@@ -209,3 +209,60 @@ func sampleRefBytes() []byte {
 	p = append(p, ref.Token[:]...)
 	return binary.BigEndian.AppendUint16(p, ref.Port)
 }
+
+func TestAckRoundTripAndTypeConfusion(t *testing.T) {
+	tx, rx := cipher(t, "pw"), cipher(t, "pw")
+	want := Ack{Status: AckRejected, Code: CodeClockSkew, Detail: "the sender's clock is about 5 minutes behind"}
+
+	m, err := SealAck(tx, sender, want)
+	if err != nil || m.Header.Type != protocol.TypeAck || int(m.Header.Length) != len(m.Body) {
+		t.Fatalf("SealAck: %+v %v", m.Header, err)
+	}
+	got, from, err := OpenAck(rx, m)
+	if err != nil || got != want || from != sender {
+		t.Fatalf("OpenAck = %+v %v %v", got, from, err)
+	}
+
+	// An ack cannot be taken for another type, nor another type for an ack, nor opened with another password.
+	if _, _, _, err := OpenItem(rx, m); !errors.Is(err, ErrUnexpectedType) {
+		t.Errorf("ack opened as clip: %v", err)
+	}
+	clip, _ := SealItem(tx, sender, textItem([]byte("x")), CopyNow())
+	if _, _, err := OpenAck(rx, clip); !errors.Is(err, ErrUnexpectedType) {
+		t.Errorf("clip opened as ack: %v", err)
+	}
+	if _, _, err := OpenAck(cipher(t, "other"), m); err == nil {
+		t.Error("ack opened with the wrong password")
+	}
+	retyped := m
+	retyped.Header.Type = protocol.TypeData
+	if _, err := OpenData(rx, retyped, sampleRef(textItem([]byte("x")))); err == nil {
+		t.Error("a retyped ack opened as data")
+	}
+}
+
+func TestAckDetailIsBoundedAndMalformedAcksAreRefused(t *testing.T) {
+	tx, rx := cipher(t, "pw"), cipher(t, "pw")
+
+	long := Ack{Status: AckRejected, Code: CodeOther, Detail: string(bytes.Repeat([]byte("x"), 5000))}
+	m, err := SealAck(tx, sender, long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := OpenAck(rx, m)
+	if err != nil || len(got.Detail) > MaxAckDetail {
+		t.Fatalf("detail not bounded: %d bytes, %v", len(got.Detail), err)
+	}
+
+	for name, p := range map[string][]byte{
+		"empty":          {},
+		"unknown status": {99, 0},
+		"unknown code":   {0, 99},
+	} {
+		h := protocol.Header{Version: protocol.Version, Type: protocol.TypeAck, Length: uint32(44 + len(p))}
+		body, _ := tx.Seal(p, sender, h.Bytes())
+		if _, _, err := OpenAck(rx, protocol.Message{Header: h, Body: body}); !errors.Is(err, ErrBadAck) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}

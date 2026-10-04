@@ -125,3 +125,45 @@ func TestOnlyOneReplyPerConnection(t *testing.T) {
 		t.Fatal("a second reply was written")
 	}
 }
+
+// SendExpectingReply: delivery failures are errors; a missing reply is not (an older receiver closes without one).
+func TestSendExpectingReplyDistinguishesNoReplyFromFailure(t *testing.T) {
+	ctx := context.Background()
+
+	addr, _ := replyServer(t, func(_ net.Addr, _ protocol.Message, reply Replier) {
+		_ = reply(msg(protocol.TypeAck, []byte("ok")))
+	})
+	got, err := SendExpectingReply(ctx, addr, msg(protocol.TypeClip, []byte("x")), 1024, 2*time.Second)
+	if err != nil || got == nil || string(got.Body) != "ok" {
+		t.Fatalf("reply = %v, %v", got, err)
+	}
+
+	// The receiver handles the message and closes without replying (a build that predates acks).
+	silent, _ := replyServer(t, func(net.Addr, protocol.Message, Replier) {})
+	start := time.Now()
+	got, err = SendExpectingReply(ctx, silent, msg(protocol.TypeClip, []byte("x")), 1024, 5*time.Second)
+	if err != nil || got != nil {
+		t.Fatalf("no reply: got %v, %v (want nil, nil)", got, err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("a closed connection took %s to be recognised as 'no reply'", time.Since(start))
+	}
+
+	// A receiver that never answers and never closes: bounded by the wait.
+	release := make(chan struct{})
+	hang, _ := replyServer(t, func(net.Addr, protocol.Message, Replier) { <-release })
+	defer close(release)
+	start = time.Now()
+	got, err = SendExpectingReply(ctx, hang, msg(protocol.TypeClip, []byte("x")), 1024, 300*time.Millisecond)
+	if err != nil || got != nil || time.Since(start) > 3*time.Second {
+		t.Fatalf("hung receiver: %v %v after %s", got, err, time.Since(start))
+	}
+
+	// Nobody there: a real error.
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	dead := l.Addr().String()
+	l.Close()
+	if _, err := SendExpectingReply(ctx, dead, msg(protocol.TypeClip, nil), 1024, time.Second); err == nil {
+		t.Fatal("expected a dial error")
+	}
+}

@@ -183,8 +183,11 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 		logApplyEr  = "failed to apply remote clipboard item"       // authentic, but the clipboard refused it
 		logReplay   = "replayed message rejected"                   // crypto: ErrReplay
 		logSending  = "sending encrypted clipboard item"            // dispatcher reached a peer
+		logTooBig   = "larger than this node accepts"               // transport: an over-limit frame (WARN, throttled; was a silent debug drop)
 	)
-	outcomes := func() int { return count(logDropped) + count(logIncompat) + count(logRejects) + count(logApplyEr) }
+	outcomes := func() int {
+		return count(logDropped) + count(logIncompat) + count(logRejects) + count(logApplyEr) + count(logTooBig)
+	}
 	processed := 0
 	barrier := func(what string) {
 		t.Helper()
@@ -259,8 +262,12 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	// malformed at the framing level, 4 messages were rejected by crypto (the empty-body
 	// one, the wrong password, the garbage and the relabelled header), and the empty
 	// authentic one failed to apply.
-	if got := count(logDropped); got != 6 {
-		t.Fatalf("dropped-frame events = %d, want 6", got)
+	// Five stay quiet debug drops; the sixth, the 4 GiB claim, is now an over-limit WARN (it used to be a silent debug drop).
+	if got := count(logDropped); got != 5 {
+		t.Fatalf("dropped-frame events = %d, want 5", got)
+	}
+	if got := count(logTooBig); got != 1 {
+		t.Fatalf("over-limit warnings = %d, want 1 (the 4 GiB claim)", got)
 	}
 	if got := count(logIncompat); got != 1 {
 		t.Fatalf("incompatible-peer warnings = %d, want 1 (the pre-v3 frame)", got)

@@ -22,6 +22,10 @@ import (
 // DefaultMaxBytes bounds what one Read will accept from xclip.
 const DefaultMaxBytes int64 = 10 * 1024 * 1024
 
+// DefaultTimeout bounds one xclip run. A multi-megabyte image takes tens of milliseconds locally; this only
+// has to be longer than a slow but live application, and short enough that a hung one is given up on.
+const DefaultTimeout = 20 * time.Second
+
 // maxTargetsBytes bounds the answer to a TARGETS query (a few dozen atom names in practice).
 const maxTargetsBytes = 64 * 1024
 
@@ -36,6 +40,11 @@ type Clipboard struct {
 	// MaxBytes caps how much content a Read accepts (0 means DefaultMaxBytes). A larger
 	// clipboard is reported as ErrTooLarge and xclip is stopped, rather than buffered.
 	MaxBytes int64
+
+	// Timeout bounds every xclip run (0 means DefaultTimeout). The caller's context is the daemon's
+	// lifetime and has no deadline, so without this a selection owner that stalls mid-transfer (an INCR
+	// transfer that never finishes) would block the watcher, and with it every later copy, forever.
+	Timeout time.Duration
 
 	// own tracks this Clipboard's own Writes so Changes does not report them back.
 	own ownWrites
@@ -71,7 +80,15 @@ func (x *Clipboard) command(ctx context.Context, args ...string) *exec.Cmd {
 
 // output runs xclip and returns at most limit bytes of stdout. If xclip produces more, it is
 // killed and clipboard.ErrTooLarge is returned, so a huge selection never sits in memory.
-func (x *Clipboard) output(ctx context.Context, limit int64, args ...string) ([]byte, error) {
+func (x *Clipboard) output(parent context.Context, limit int64, args ...string) ([]byte, error) {
+	timeout := x.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
 	cmd := x.command(ctx, args...)
 
 	stdout, err := cmd.StdoutPipe()
@@ -101,8 +118,12 @@ func (x *Clipboard) output(ctx context.Context, limit int64, args ...string) ([]
 		return nil, clipboard.ErrTooLarge
 	}
 
+	if parent.Err() != nil {
+		return nil, parent.Err() // the caller gave up (shutdown), not a fault of the owner
+	}
+
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, errors.Join(clipboard.ErrUnavailable, fmt.Errorf("xclip did not finish within %s (selection owner stalled?)", timeout))
 	}
 
 	if readErr != nil {

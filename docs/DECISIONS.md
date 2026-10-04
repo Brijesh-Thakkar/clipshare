@@ -1345,7 +1345,7 @@ dev machine (the first attempt, started the evening before, was lost to a reboot
 | FuzzDecrypt (`pkg/crypto`) | 30,806,112 | 9 | none |
 | FuzzRoundTrip (`pkg/crypto`) | 12,170,170 | 15 | none |
 
-Round 2 (125 minutes each) is recorded below when it finishes. "No finding" is the absence of a crash or invariant violation in the
+Round 2 (125 minutes each) is recorded in the entry of 2026-10-04 on the first real-namespace run. "No finding" is the absence of a crash or invariant violation in the
 inputs tried, not a proof; the fuzz targets only reach the parsers, not the transport or daemon.
 
 **Measurements (item 5).** `docs/MEASUREMENTS.md` sections 3-4: inline transfer is about 10 ms per MiB on loopback (22 ms for 1 MiB, 89 ms
@@ -1374,6 +1374,49 @@ thresholds coincide:
 - An image offered only in an unsupported format is silently ignored.
 - Clock drift beyond 60 s fails silently at discovery (above).
 - A copied password is synced like any other text; the "do not record" hints of password managers are not honoured.
+
+## 2026-10-04 — First real-namespace run of the netns harness: a read/apply race, and what it taught about the harness
+
+The owner ran `sudo ./scripts/netns-test.sh --negative-control` on real root namespaces for the first time.
+
+**Bug 1 (real, fixed in `447db03`): a clipboard read that raced with a remote apply was reported as a new local copy.** The watcher read the
+clipboard outside the engine lock and judged it afterwards. If a remote item was applied in between, the stale read had a different hash, was stamped
+as a NEW local copy (newer than the remote item) and sent to peers: it overwrote the item on the sender, or made the receiver skip its pending
+fetch as "older". That is why scenario 1's 1 MiB check failed while the identical scenario 2 passed (the window is one xclip read; pure timing). The
+fix counts remote applies and discards any read that overlapped one. Proven with deterministic unit tests (polling and events), and a daemon-level test
+with a fake xclip whose reads take 300 ms; with the check disabled both machines end up holding the PREVIOUS item. The owner's re-run confirmed
+scenarios 1 and 2 pass all seven checks.
+**Audit of the same bug class (check-then-act across separate lock acquisitions).** Found and fixed one more instance: deciding "this read is a new
+local copy" and stamping it were two lock acquisitions, so a remote apply landing between them could leave a stale copy stamped newer; both are now
+one critical section (`claimLocalCopy`; the event path stamps inside its existing lock). This one has no deterministic test (the window is between
+two statements); it is closed by construction and by the existing conflict tests. Checked and found sound: `ApplyRemote` re-checks inside its lock after
+the puller's `Newer` pre-check; the dispatcher sends and holds under one lock; `Snapshots` and the puller's generation check are locked. Residual,
+not fixed: `x11.ownWrites` suppresses the FIRST selection event within 3 s of a Write; if a Write succeeds but its event never arrives, a genuine user
+copy within 3 s would be taken for it (rare; the cost is one lost copy).
+
+**Self-delivery (fixed).** Nothing on the send or receive path compared a message's sender label with the node's own, so a message reflected back to
+its sender would have been applied. Clip, ref and fetch from the node's own label are now refused and logged, with daemon-level and unit proof.
+
+**Harness lesson (cost two rounds of confusion).** The failure report printed whatever `A.log`/`B.log` held LAST, which was always the negative control's
+output: the pre-fix daemon sending to `:9090` (itself) while the other node stays silent is exactly what that scenario expects. Logs are now saved per
+scenario, only failed scenarios' logs are printed under their own heading, and the control's output is printed only if the control itself failed. The new
+labelling had a bug of its own (an extra argument) that a one-host dry run caught before it shipped. The 1 MiB check now says never-arrived /
+truncated / hash-mismatch. Scenarios 3 and 4 (images, announce/fetch between namespaces) FAILED at "text never crossed A -> B" on the owner's
+machine with the prerequisites present; their cause is **not yet known**, and diagnostics (X server and xclip state per namespace) now print on that failure.
+Do not infer anything about them from the control's output.
+
+**Fuzz round 2 (M3.5 item 4), 2026-10-04 07:37-13:18, 125 minutes per target, six targets in parallel, `-parallel 1` each:**
+
+| target | executions | corpus entries | findings |
+|---|---|---|---|
+| FuzzParseHeader | 309,271,056 | 17 | none |
+| FuzzReadMessage | 280,097,862 | 31 | none |
+| FuzzOpenPullMessages | 212,337,377 | 46 | none |
+| FuzzParseBeacon | 168,818,809 | 561 | none |
+| FuzzDecrypt | 60,856,720 | 10 | none |
+| FuzzRoundTrip | 23,972,510 | 17 | none |
+
+Together with round 1 (65 minutes each) that is about 3 hours 10 minutes per target and no finding. Corpora are not committed.
 
 ## Deferred findings
 

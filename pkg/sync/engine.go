@@ -308,10 +308,14 @@ func (e *Engine) handleEvent(ctx context.Context, onLocalChange func(item clipbo
 
 	suppress := (e.remoteAt != (time.Time{}) && e.remoteHash == hash && now.Sub(e.remoteAt) < echoWindow) ||
 		(e.reportAt != (time.Time{}) && e.reportHash == hash && now.Sub(e.reportAt) < repeatWindow)
+	var meta Meta
 	if !suppress {
 		e.reportHash, e.reportAt = hash, now
 		// Keep polling's state consistent too, in case we fall back to it.
 		e.lastHash, e.hasLastHash = hash, true
+		// Stamped in the SAME critical section as the decision: a remote item applied between "this is a new
+		// local copy" and the stamp would otherwise be stamped OLDER than a copy that was read before it.
+		meta = e.stampLocalCopyLocked()
 	}
 	e.mu.Unlock()
 
@@ -320,7 +324,7 @@ func (e *Engine) handleEvent(ctx context.Context, onLocalChange func(item clipbo
 		return
 	}
 
-	onLocalChange(item, e.noteLocalCopy())
+	onLocalChange(item, meta)
 }
 
 // poll checks the clipboard every interval. It is the fallback for backends without change events.
@@ -349,12 +353,13 @@ func (e *Engine) poll(ctx context.Context, onLocalChange func(item clipboard.Ite
 
 			hash := hashItem(item)
 
-			if !e.shouldProcess(hash, gen) {
+			meta, ok := e.claimLocalCopy(hash, gen)
+			if !ok {
 				continue
 			}
 
 			// Do not hold e.mu while invoking user/network code.
-			onLocalChange(item, e.noteLocalCopy())
+			onLocalChange(item, meta)
 		}
 	}
 }
@@ -366,6 +371,11 @@ func (e *Engine) noteLocalCopy() Meta {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	return e.stampLocalCopyLocked()
+}
+
+// stampLocalCopyLocked is noteLocalCopy for a caller that already holds e.mu.
+func (e *Engine) stampLocalCopyLocked() Meta {
 	e.seq++
 	m := Meta{CopiedAt: e.now(), Seq: e.seq}
 
@@ -390,21 +400,29 @@ func (e *Engine) generation() uint64 {
 // important because the callback may transmit the item while another
 // goroutine concurrently receives a remote clipboard item.
 func (e *Engine) shouldProcess(hash [32]byte, gen uint64) bool {
+	_, ok := e.claimLocalCopy(hash, gen)
+	return ok
+}
+
+// claimLocalCopy is shouldProcess that also stamps the copy, in the same critical section. Deciding that a read is
+// a new local copy and stamping it must be one step: if a remote item were applied between the two, the stale copy
+// would be stamped newer than the item that has since replaced it on the clipboard.
+func (e *Engine) claimLocalCopy(hash [32]byte, gen uint64) (Meta, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	if e.applyGen != gen {
-		return false
+		return Meta{}, false
 	}
 
 	if e.hasLastHash && e.lastHash == hash {
-		return false
+		return Meta{}, false
 	}
 
 	e.lastHash = hash
 	e.hasLastHash = true
 
-	return true
+	return e.stampLocalCopyLocked(), true
 }
 
 // OnRemoteItem applies an item as if it had just been copied: it is always newer than anything known.

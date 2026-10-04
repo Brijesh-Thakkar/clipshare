@@ -11,6 +11,7 @@ import (
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
+	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 )
 
 // newRejectLogger returns a transport.Limits.OnReject callback that logs at
@@ -138,6 +139,24 @@ func newUnusableBeaconLogger(interval time.Duration) func(host string, kind disc
 			slog.Warn("a discovery message from this network failed authentication and was ignored",
 				"peer", host, "likely_cause", "the other machine uses a different password",
 				"also_possible", "another program or a stranger is sending to the discovery port")
+		}
+	}
+}
+
+// logSkippedCopy reports a local copy that was not synced. Details are sizes, format names and error texts, never content.
+func logSkippedCopy(maxPayload int64) func(syncengine.Skip) {
+	return func(k syncengine.Skip) {
+		switch k.Reason {
+		case syncengine.SkipTooLarge:
+			slog.Warn("a copy was not synced: it is larger than the size limit",
+				"limit_bytes", maxPayload, "detail", k.Detail, "action", "raise -max-payload-size (at most 10481664) or copy less")
+		case syncengine.SkipUnsupportedFormat:
+			slog.Info("a copy was not synced: it is in a format ClipShare cannot carry",
+				"offered", k.Detail, "supported", "text and image/png")
+		case syncengine.SkipInvalidContent:
+			slog.Warn("a copy was not synced: its content is not valid for its format", "detail", k.Detail)
+		default:
+			slog.Warn("a copy was not synced: the clipboard could not be read", "detail", k.Detail)
 		}
 	}
 }

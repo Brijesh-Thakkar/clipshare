@@ -79,6 +79,12 @@ func TestDaemonRecoversFromAnOwnerThatStallsMidTransfer(t *testing.T) {
 			t.Fatalf("the daemon never recovered; logs:\n%s", logs.String())
 		case s := <-peer.items:
 			if s == "after the hang" {
+				// The user was told the stalled owner's copy could not be read (and why), not left wondering.
+				for _, want := range []string{"level=WARN", "a copy was not synced: the clipboard could not be read", "did not finish"} {
+					if !strings.Contains(logs.String(), want) {
+						t.Fatalf("no report of the stalled read (missing %q):\n%s", want, logs.String())
+					}
+				}
 				return
 			}
 		}
@@ -121,5 +127,51 @@ func TestImageOnlyInAnUnsupportedFormatIsIgnoredAndDoesNotBlockLaterCopies(t *te
 	}
 	if strings.Contains(logs.String(), "level=ERROR") || strings.Contains(logs.String(), "level=WARN") {
 		t.Fatalf("an unsupported image produced warnings or errors:\n%s", logs.String())
+	}
+	// Not silent: the user is told, at the default level, that the copy was not synced and what was offered.
+	for _, want := range []string{"level=INFO", "a copy was not synced: it is in a format ClipShare cannot carry", "image/bmp", "image/tiff"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("the log never says the unsupported copy was not synced (missing %q):\n%s", want, logs.String())
+		}
+	}
+}
+
+// A copy larger than max-payload-size used to be discarded in complete silence (the engine swallowed read errors), and a
+// 4K screenshot easily exceeds 10 MiB. The user is now told, at the default level, with the limit and what to do.
+func TestACopyLargerThanTheLimitIsReported(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	display := privateXvfb(t)
+	udp, logs := startDaemonOnDisplay(t, display, "-max-payload-size", "100000")
+
+	cipher, err := clipcrypto.NewCipher(daemonPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := startReceiver(t, udp, cipher)
+	copyOnDisplay(t, display, "warm-up")
+	peer.next(t, "the warm-up text")
+
+	copyOnDisplay(t, display, strings.Repeat("x", 500000))
+	eventually(t, "the daemon to say the copy was too large", 15*time.Second, func() bool {
+		return strings.Contains(logs.String(), "a copy was not synced: it is larger than the size limit")
+	})
+	var line string
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "larger than the size limit") {
+			line = l
+		}
+	}
+	for _, want := range []string{"level=WARN", "limit_bytes=100000", "max-payload-size"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("the report lacks %q: %s", want, line)
+		}
+	}
+
+	// And the daemon carries on: the next, small copy still syncs.
+	copyOnDisplay(t, display, "small again")
+	if got := peer.next(t, "a small copy after the oversized one"); got != "small again" {
+		t.Fatalf("got %d bytes", len(got))
 	}
 }

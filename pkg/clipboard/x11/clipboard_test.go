@@ -274,15 +274,32 @@ func TestFormatsPutsAnImageBeforeText(t *testing.T) {
 	}
 }
 
-func TestUnsupportedTargetsAreNotReportedAsContent(t *testing.T) {
+// A clipboard holding only formats we do not carry is NOT "empty": the user copied something and expects it to sync, so
+// the backend says what was offered (and the daemon logs it). It is also never reported as content. (This test used to
+// require ErrEmpty, which made such copies vanish without a trace.)
+func TestUnsupportedTargetsAreReportedAsUnsupportedNotAsContentOrAsEmpty(t *testing.T) {
 	display := privateDisplay(t)
 	c := &Clipboard{Display: display}
 	ctx := ctx5(t)
 
 	setRaw(t, display, "text/html", []byte("<b>rich</b>"))
 
-	if _, err := c.Formats(ctx); !errors.Is(err, clipboard.ErrEmpty) {
-		t.Fatalf("a clipboard holding only text/html: Formats err = %v, want ErrEmpty (nothing we can carry)", err)
+	_, err := c.Formats(ctx)
+	var nsf *clipboard.NoSupportedFormatError
+	if !errors.Is(err, clipboard.ErrNoSupportedFormat) || !errors.As(err, &nsf) {
+		t.Fatalf("a clipboard holding only text/html: Formats err = %v, want a NoSupportedFormatError", err)
+	}
+	found := false
+	for _, o := range nsf.Offered {
+		if o == "text/html" {
+			found = true
+		}
+		if o == "TARGETS" || o == "TIMESTAMP" {
+			t.Errorf("housekeeping target %q listed as offered content", o)
+		}
+	}
+	if !found {
+		t.Fatalf("the offered formats do not include text/html: %v", nsf.Offered)
 	}
 }
 

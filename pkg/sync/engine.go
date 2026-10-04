@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +54,40 @@ func (a stamp) after(b stamp) bool {
 	return a.seq > b.seq
 }
 
+// SkipReason classifies a local copy that was NOT synced.
+type SkipReason int
+
+const (
+	// SkipTooLarge: the copied item is larger than the size limit.
+	SkipTooLarge SkipReason = iota + 1
+	// SkipUnsupportedFormat: the clipboard holds data, but none in a format this build can carry.
+	SkipUnsupportedFormat
+	// SkipInvalidContent: the content does not match its declared format (for example an absurd image).
+	SkipInvalidContent
+	// SkipReadFailed: the clipboard could not be read (the backend is unavailable, or the owner stalled).
+	SkipReadFailed
+)
+
+func (r SkipReason) String() string {
+	switch r {
+	case SkipTooLarge:
+		return "too-large"
+	case SkipUnsupportedFormat:
+		return "unsupported-format"
+	case SkipInvalidContent:
+		return "invalid-content"
+	case SkipReadFailed:
+		return "read-failed"
+	}
+	return "unknown"
+}
+
+// Skip describes a copy that was not synced and why. Detail holds sizes, format names or an error text, never content.
+type Skip struct {
+	Reason SkipReason
+	Detail string
+}
+
 // Result says what ApplyRemote did.
 type Result int
 
@@ -89,6 +124,15 @@ type Engine struct {
 	// self labels this node's local copies (see stamp); zero unless SetIdentity is called.
 	self [8]byte
 	seq  uint64
+
+	// onSkip, if set, is told about every local copy that is not synced (see Skip). This daemon has no UI, so the caller
+	// logs it: silently discarding a copy is a bug whether or not the code works as designed.
+	onSkip func(Skip)
+
+	// lastSkip is the last reported skip while polling, so the same unsyncable item is reported once rather than on every
+	// tick; it is cleared by any read that succeeds or finds the clipboard empty. Events do not use it: each event is a
+	// user action and is reported.
+	lastSkip string
 
 	// applyGen counts remote items applied (or attempted) by ApplyRemote. A watcher notes it BEFORE it reads
 	// the clipboard and discards the read if it changed: that read may have been taken before the remote item was
@@ -161,6 +205,48 @@ func (e *Engine) SetIdentity(id [8]byte) { e.self = id }
 // SetEvents enables or disables use of the backend's change notifications. When disabled (or the
 // backend has none, or they fail) the engine polls. Call before StartWatcher.
 func (e *Engine) SetEvents(enabled bool) { e.useEvents = enabled }
+
+// SetOnSkip registers the callback for copies that are not synced. Call before StartWatcher.
+func (e *Engine) SetOnSkip(f func(Skip)) { e.onSkip = f }
+
+// noteReadError classifies a failed read and reports it if it is a copy the user would expect to be synced. polling
+// says whether to remember the report so that the next identical tick stays quiet.
+func (e *Engine) noteReadError(ctx context.Context, err error, polling bool) {
+	var (
+		skip Skip
+		nsf  *clipboard.NoSupportedFormatError
+	)
+
+	switch {
+	case ctx.Err() != nil:
+		return // shutdown, not a fault
+	case errors.Is(err, clipboard.ErrEmpty), errors.Is(err, clipboard.ErrUnsupported):
+		e.lastSkip = "" // nothing there (or nothing we asked for): normal
+		return
+	case errors.Is(err, clipboard.ErrTooLarge):
+		skip = Skip{SkipTooLarge, err.Error()}
+	case errors.As(err, &nsf):
+		skip = Skip{SkipUnsupportedFormat, strings.Join(nsf.Offered, ", ")}
+	case errors.Is(err, clipboard.ErrInvalid):
+		skip = Skip{SkipInvalidContent, err.Error()}
+	default:
+		skip = Skip{SkipReadFailed, err.Error()}
+	}
+
+	if e.onSkip == nil {
+		return
+	}
+
+	if polling {
+		key := skip.Reason.String() + "|" + skip.Detail
+		if key == e.lastSkip {
+			return
+		}
+		e.lastSkip = key
+	}
+
+	e.onSkip(skip)
+}
 
 // SetPreference sets which formats are synchronised and in what order of preference. It must be
 // called before StartWatcher. Formats this build cannot carry are ignored.
@@ -293,7 +379,8 @@ func (e *Engine) handleEvent(ctx context.Context, onLocalChange func(item clipbo
 
 		var err error
 		if item, err = e.readCurrent(ctx); err != nil {
-			return // empty, unsupported, or a transient error: wait for the next event
+			e.noteReadError(ctx, err, false)
+			return // wait for the next event
 		}
 
 		hash = hashItem(item)
@@ -348,8 +435,12 @@ func (e *Engine) poll(ctx context.Context, onLocalChange func(item clipboard.Ite
 					return nil
 				}
 
+				e.noteReadError(ctx, err, true)
+
 				continue
 			}
+
+			e.lastSkip = "" // a successful read ends any earlier skip
 
 			hash := hashItem(item)
 

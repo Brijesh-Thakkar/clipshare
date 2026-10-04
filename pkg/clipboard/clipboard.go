@@ -3,6 +3,8 @@ package clipboard
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 )
 
 // Sentinel errors for explicit domain-level error handling, we are not introducing OS level errors.
@@ -18,6 +20,20 @@ var (
 	// that is not a PNG, or one declaring absurd dimensions).
 	ErrInvalid = errors.New("clipboard content is not valid for its format")
 )
+
+// ErrNoSupportedFormat: the clipboard holds data, but none of it in a format this build can carry (an image offered
+// only as BMP or JPEG, a list of files, ...). It is returned as a *NoSupportedFormatError naming what WAS offered, so the
+// user can be told why their copy was not shared. An empty clipboard is ErrEmpty, not this.
+var ErrNoSupportedFormat = errors.New("the clipboard holds no format ClipShare can sync")
+
+// NoSupportedFormatError carries the formats the selection owner offered (type names only, never content).
+type NoSupportedFormatError struct{ Offered []string }
+
+func (e *NoSupportedFormatError) Error() string {
+	return fmt.Sprintf("%v (offered: %s)", ErrNoSupportedFormat, strings.Join(e.Offered, ", "))
+}
+
+func (e *NoSupportedFormatError) Unwrap() error { return ErrNoSupportedFormat }
 
 // above will be used by callers to handle errors in better way
 

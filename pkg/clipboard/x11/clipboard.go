@@ -115,7 +115,7 @@ func (x *Clipboard) output(parent context.Context, limit int64, args ...string) 
 	waitErr := cmd.Wait()
 
 	if tooLarge {
-		return nil, clipboard.ErrTooLarge
+		return nil, fmt.Errorf("%w: more than %d bytes (the limit is max-payload-size)", clipboard.ErrTooLarge, limit)
 	}
 
 	if parent.Err() != nil {
@@ -206,10 +206,36 @@ func (x *Clipboard) Formats(ctx context.Context) ([]clipboard.Format, error) {
 	formats := orderFor(names)
 
 	if len(formats) == 0 {
+		// An empty clipboard answers TARGETS with an error (ErrEmpty above). Reaching here means the owner offered
+		// something, just nothing we carry: say what, so the user can be told why the copy was not shared.
+		if offered := interestingTargets(names); len(offered) > 0 {
+			return nil, &clipboard.NoSupportedFormatError{Offered: offered}
+		}
 		return nil, clipboard.ErrEmpty
 	}
 
 	return formats, nil
+}
+
+// protocolTargets are X selection housekeeping targets every owner offers; they say nothing about the content.
+var protocolTargets = map[string]bool{
+	"TARGETS": true, "TIMESTAMP": true, "MULTIPLE": true, "SAVE_TARGETS": true, "DELETE": true,
+	"INSERT_PROPERTY": true, "INSERT_SELECTION": true, "LENGTH": true, "LIST_LENGTH": true, "ATOM": true,
+}
+
+// interestingTargets keeps the target names that describe content, at most eight, for the "not synced" message.
+func interestingTargets(names []string) []string {
+	var out []string
+	for _, n := range names {
+		if protocolTargets[n] {
+			continue
+		}
+		out = append(out, n)
+		if len(out) == 8 {
+			break
+		}
+	}
+	return out
 }
 
 // orderFor maps the raw target names a selection owner offers to the supported formats, best first:

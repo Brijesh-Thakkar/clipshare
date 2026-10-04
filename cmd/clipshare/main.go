@@ -112,6 +112,10 @@ func main() {
 	// on every machine.
 	engine.SetIdentity(senderID)
 
+	// A copy that cannot be synced is reported, not discarded in silence: this daemon has no UI, so a log line is
+	// the only way the user can learn that their copy was not shared (and why).
+	engine.SetOnSkip(logSkippedCopy(cfg.MaxPayloadSize))
+
 	// Initialize and bind the TCP server FIRST.
 	//
 	// Discovery needs to advertise this address so that other peers

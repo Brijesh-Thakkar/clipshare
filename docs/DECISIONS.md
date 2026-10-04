@@ -1446,6 +1446,25 @@ section (`claimLocalCopy`; the event path stamps inside its lock). The window it
 refactor that splits "claim" and "stamp" into separate lock acquisitions would silently reopen the bug**: the existing tests would still pass.
 Anyone touching `claimLocalCopy`, `stampLocalCopyLocked`, `handleEvent` or `poll` must keep those steps in one critical section.
 
+## 2026-10-04 — The isolation check itself was wrong (ss cannot see other namespaces' unix sockets); replaced by a probe over the daemon's own route
+
+The distinct-display fix worked on the owner's machine (A and B each answered their own TARGETS query and probes), but the precondition aborted both
+scenarios: it reported the socket files "served by pids none/none". Cause: unix sockets are per NETWORK namespace for listing purposes, so `ss` run
+from the host namespace could not see sockets created inside the nodes' namespaces. The check failed in the environment it guards because it had only
+ever been tested outside it (one host, no namespaces): **lesson recorded: a check tested only outside the environment it guards can fail in the
+environment it guards**; every stand-in failure I tried failed "as intended" and none of them exercised the namespace case.
+**Choice.** Not `ss` inside each namespace and not /proc inode matching: both only INFER who owns a socket. What matters is the route the daemon uses
+(the socket file, via xgb) and that is directly testable: `internal/xtest/cmd/xprobe` is a ~40-line xgb client, run inside each node's namespace, that
+reports whether the CLIPBOARD selection has an owner on a display. With only node A holding a sentinel, A's file socket must report an owner and B's must
+not; a B whose socket file led to A's server would report A's owner. The xclip-route sentinel check (each node reads back only its own) stays as the second
+hard check. Verified on one host against the ORIGINAL bug's exact shape (B's socket file replaced by a symlink to A's server while B's abstract socket still
+reaches its own): FAILED, as it should. Still not verified: the check inside real namespaces (that is the owner's next run).
+**Three distinguishable outcomes**, because conflating them produced the confusing result: (1) servers genuinely SHARED (same display number, the file
+route reaching the other node's server, or the xclip route reading the wrong sentinel): scenario aborts with a message that says so; (2) the daemon-route
+probe COULD NOT RUN (xprobe missing or failing): reported as "could not be fully checked, not a finding about the servers", the xclip-route check and the
+distinct numbers stand, and the scenario continues with a WARN; (3) verified. When a scenario aborts before starting daemons, the FAIL line says so
+and the empty logs are labelled ("no daemon was started in this scenario") instead of looking like daemons that failed to log.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

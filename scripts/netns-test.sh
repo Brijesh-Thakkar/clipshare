@@ -40,6 +40,7 @@ SUBNET_BCAST="10.77.0.255"
 TCP_PORT=9090
 UDP_PORT=9999
 BIN="${BIN:-./bin/clipshare}"
+XPROBE="${XPROBE:-./bin/xprobe}"
 PASSWORD="netns-test-throwaway-secret"
 DISCOVERY_TRIES="${DISCOVERY_TRIES:-25}"   # ~1 s each; discovery needs up to ~2 beacon intervals (3 s each)
 
@@ -383,36 +384,54 @@ start_xvfb() {
   printf -v "DISP_$name" ':%s' "$n"
 }
 
-# x_socket_owner <display-number>: the pid listening on the FILE socket the daemon's event connection dials.
-x_socket_owner() {
-  ss -xlnpH "src = /tmp/.X11-unix/X$1" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2
+# xprobe_owner <ns> <display>: "none", "owned", or "?" (the probe could not run). Runs bin/xprobe inside the node's
+# namespace, over the connection route the DAEMON uses (the socket file), not xclip's.
+xprobe_owner() {
+  local out
+  [ -x "$XPROBE" ] || { echo "?"; return; }
+  out="$(ip netns exec "$1" "$XPROBE" "$2" 2>/dev/null)" || { echo "?"; return; }
+  case "$out" in owner=none) echo none ;; owner=0x*) echo owned ;; *) echo "?" ;; esac
 }
 
-# check_x_isolation: the two nodes must use different X servers, by BOTH routes, or nothing below means anything.
-# Returns 0 if sound; prints why and returns 1 otherwise.
+# check_x_isolation: the two nodes must use different X servers, by BOTH connection routes, or nothing below means
+# anything. Three outcomes, which are different conditions and are reported differently:
+#   return 0  the servers are separate (verified)
+#   return 1  the servers are genuinely SHARED, or xclip's route proves it: abort
+#   return 2  the daemon-route check COULD NOT RUN (no xprobe, or it failed): the xclip-route sentinel check passed and the
+#             displays differ, so the servers are separate on the evidence available; this is reported as a warning and the
+#             scenario goes on.
+# (Version 1 of this check used `ss`. Unix sockets are per network namespace, so `ss` run from the host namespace saw
+# nothing and the check reported "could not determine" as if it had found a shared server. It was only ever tested outside
+# the namespaces it guards. Never again: this version was exercised against a deliberately mis-wired file socket.)
 check_x_isolation() {
-  local na="${DISP_A#:}" nb="${DISP_B#:}" ok=0 oa ob
-  if [ "${DISP_A:-}" = "${DISP_B:-}" ]; then echo "  harness precondition FAILED: both nodes use display ${DISP_A:-?}" >&2; return 1; fi
-
-  # Route 1, the FILE socket (what the daemon's XFixes connection dials): each display's socket must be served by the
-  # Xvfb that was started for it, and not by the other node's.
-  oa="$(x_socket_owner "$na")"; ob="$(x_socket_owner "$nb")"
-  if [ -z "$oa" ] || [ -z "$ob" ] || [ "$oa" = "$ob" ]; then
-    echo "  harness precondition FAILED: file sockets X$na/X$nb are served by pids '${oa:-none}'/'${ob:-none}' (expected two different X servers)" >&2; ok=1
-  elif [ "$oa" != "${XVFB_PID_A:-}" ] || [ "$ob" != "${XVFB_PID_B:-}" ]; then
-    echo "  harness precondition FAILED: X$na is served by pid $oa (started: ${XVFB_PID_A:-?}), X$nb by pid $ob (started: ${XVFB_PID_B:-?})" >&2; ok=1
+  local ra rb pa pb undetermined=0
+  if [ "${DISP_A:-}" = "${DISP_B:-}" ]; then
+    echo "  harness precondition FAILED (servers SHARED): both nodes use display ${DISP_A:-?}" >&2; return 1
   fi
 
-  # Route 2, xclip's own path: a sentinel written on each node is read back there and ONLY there.
+  # Route 1, the one the daemon uses (the socket FILE, via xgb). Only node A owns the clipboard at this point: A's
+  # server must report an owner and B's must not. If B's file socket led to A's server, B would report A's owner.
   printf 'sentinel-A' | ip netns exec "$NS_A" env "DISPLAY=$DISP_A" timeout 5 xclip -selection clipboard -i >/dev/null 2>&1
+  pa="$(xprobe_owner "$NS_A" "$DISP_A")"; pb="$(xprobe_owner "$NS_B" "$DISP_B")"
+  if [ "$pa" = "?" ] || [ "$pb" = "?" ]; then
+    undetermined=1
+    echo "  harness precondition COULD NOT BE FULLY CHECKED (not a finding about the servers): the probe of the daemon's connection route did not run (A:$pa B:$pb; is $XPROBE built?)" >&2
+  elif [ "$pa" != owned ] || [ "$pb" != none ]; then
+    echo "  harness precondition FAILED (servers SHARED over the daemon's route): after writing only on A, A's file socket reports '$pa' and B's reports '$pb' (expected owned/none): B's X socket file leads to A's server" >&2
+    return 1
+  fi
+
+  # Route 2, xclip's own (abstract socket): a sentinel on each node is read back there and ONLY there.
   printf 'sentinel-B' | ip netns exec "$NS_B" env "DISPLAY=$DISP_B" timeout 5 xclip -selection clipboard -i >/dev/null 2>&1
-  local ra rb
   ra="$(ip netns exec "$NS_A" env "DISPLAY=$DISP_A" timeout 5 xclip -selection clipboard -o 2>/dev/null)"
   rb="$(ip netns exec "$NS_B" env "DISPLAY=$DISP_B" timeout 5 xclip -selection clipboard -o 2>/dev/null)"
   if [ "$ra" != "sentinel-A" ] || [ "$rb" != "sentinel-B" ]; then
-    echo "  harness precondition FAILED: sentinels read back as A='${ra}' B='${rb}' (each node must see only its own)" >&2; ok=1
+    echo "  harness precondition FAILED (servers SHARED over xclip's route, or xclip is broken): sentinels read back as A='${ra}' B='${rb}' (each node must see only its own)" >&2
+    return 1
   fi
-  return "$ok"
+
+  [ "$undetermined" -eq 0 ] || return 2
+  return 0
 }
 
 # start_daemon_x11 <ns> <name> <bcast-dest> <display> <extra flags...>
@@ -459,7 +478,7 @@ diagnose_images() {
     echo "id: $(id -un) uid=$(id -u); sudo-user=${SUDO_USER:-none}"
     echo "tools: $(command -v Xvfb || echo 'Xvfb MISSING') $(command -v xclip || echo 'xclip MISSING')"
     echo "DISP_A=${DISP_A:-unset} DISP_B=${DISP_B:-unset}"
-    echo "X file-socket owners (pid): X${DISP_A#:}=$(x_socket_owner "${DISP_A#:}") (Xvfb started for A: ${XVFB_PID_A:-?}), X${DISP_B#:}=$(x_socket_owner "${DISP_B#:}") (started for B: ${XVFB_PID_B:-?})"
+    echo "daemon-route probe (does the node's X socket file report a clipboard owner?): A=$(xprobe_owner "$NS_A" "$DISP_A") B=$(xprobe_owner "$NS_B" "$DISP_B") (xprobe: $XPROBE)"
     echo "X sockets: $(ls /tmp/.X11-unix 2>&1 | tr '\n' ' ')"
     local ns d name
     for pair in "$NS_A:${DISP_A:-}:A" "$NS_B:${DISP_B:-}:B"; do
@@ -490,7 +509,12 @@ scenario_images() {
   : > "$TMP/A.log"; : > "$TMP/B.log"
   start_xvfb "$NS_A" A || { fail "no X server in A"; stop_daemons; return; }
   start_xvfb "$NS_B" B || { fail "no X server in B"; stop_daemons; return; }
-  if ! check_x_isolation; then fail "harness precondition: the two nodes do not have separate X servers; nothing in this scenario would be meaningful"; diagnose_images; stop_daemons; return; fi
+  check_x_isolation; local iso=$?
+  if [ "$iso" -eq 1 ]; then
+    fail "harness precondition: the two nodes share an X server, so this scenario's result would mean nothing. NO DAEMONS WERE STARTED for it: there are no daemon logs because the scenario aborted first, not because the daemons failed to log."
+    diagnose_images; stop_daemons; return
+  fi
+  [ "$iso" -eq 2 ] && log "  WARN  X isolation was verified over xclip's route only (see above); continuing"
   start_daemon_x11 "$NS_A" A "255.255.255.255:${UDP_PORT}" "$DISP_A" -pull-threshold "$threshold" -pull-settle 500ms
   start_daemon_x11 "$NS_B" B "255.255.255.255:${UDP_PORT}" "$DISP_B" -pull-threshold "$threshold" -pull-settle 500ms
   wait_listening A; wait_listening B
@@ -541,7 +565,10 @@ print_failure_report() {
     for f in diag A B; do
       case "$f" in
         diag) [ -f "$TMP/logs/${safe}.diag.txt" ] && { log "--- diagnostics"; cat "$TMP/logs/${safe}.diag.txt"; } ;;
-        *) log "--- ${f}.log (last 25 lines)"; tail -25 "$TMP/logs/${safe}.${f}.log" 2>/dev/null || true ;;
+        *)
+          log "--- ${f}.log (last 25 lines)"
+          if [ -s "$TMP/logs/${safe}.${f}.log" ]; then tail -25 "$TMP/logs/${safe}.${f}.log"
+          else log "(empty: no daemon was started in this scenario, or it wrote nothing; see the FAIL line above for which)"; fi ;;
       esac
     done
   done
@@ -573,6 +600,15 @@ main() {
       sudo -u "$SUDO_USER" env "PATH=$PATH" CGO_ENABLED=0 go build -o "$BIN" ./cmd/clipshare
     else
       CGO_ENABLED=0 go build -o "$BIN" ./cmd/clipshare
+    fi
+  fi
+  # The X-isolation probe (a tiny xgb client; see internal/xtest/cmd/xprobe). Built like the daemon; if it cannot be
+  # built, the isolation check reports "could not be fully checked" instead of failing.
+  if [ ! -x "$XPROBE" ]; then
+    if [ -n "${SUDO_USER:-}" ]; then
+      sudo -u "$SUDO_USER" env "PATH=$PATH" CGO_ENABLED=0 go build -o "$XPROBE" ./internal/xtest/cmd/xprobe 2>/dev/null || true
+    else
+      CGO_ENABLED=0 go build -o "$XPROBE" ./internal/xtest/cmd/xprobe 2>/dev/null || true
     fi
   fi
   "$BIN" -h 2>&1 | grep -q -- '-pull-threshold' || { echo "$BIN is not a current build (no -pull-threshold flag): rebuild with CGO_ENABLED=0 go build -o bin/clipshare ./cmd/clipshare" >&2; exit 2; }

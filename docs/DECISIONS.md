@@ -1418,6 +1418,34 @@ Do not infer anything about them from the control's output.
 
 Together with round 1 (65 minutes each) that is about 3 hours 10 minutes per target and no finding. Corpora are not committed.
 
+## 2026-10-04 — Scenarios 3/4 were a harness bug: network namespaces do not isolate the X socket FILE
+
+**Cause (found from the owner's diagnostics, confirmed in the library source).** Both nodes' X servers were started with `Xvfb -displayfd`, and
+each namespace chose display `:0`. An X server listens on an abstract socket (per network namespace) AND on the file `/tmp/.X11-unix/X0` (one
+filesystem, shared by every namespace). `xclip` (libxcb) prefers the abstract socket, so it reached its own namespace's server; the daemon's
+change-event connection (`jezek/xgb`, which dials only the file; `conn.go:201`) reached whichever Xvfb had bound the file last. The nodes
+looked isolated and shared an event source, so "text never crossed A -> B" had no possible answer. The daemon and the network path were fine
+(A sent, B received and decrypted, as the owner observed). This is a harness defect; no production code was changed for it.
+**Fix.** Each node gets an explicit, distinct, free display number (70 and up, never `:0`, so a real session cannot be involved). `check_x_isolation`
+runs before any image scenario and refuses to proceed unless (1) the two displays differ, (2) the FILE socket of each display is served by the Xvfb
+that was started for that node (checked with `ss -xlnp`: the route the daemon uses), and (3) a sentinel written on each node reads back only there
+(the route xclip uses). I chose numbering plus a verified check over a private mount namespace for `/tmp/.X11-unix`: both give structural isolation,
+but the mount namespace needs the daemons started under `unshare`, whereas numbering works with the unmodified daemon and the check turns any
+future mistake into a loud failure. The check was shown to fail for: equal display numbers (the original bug), a node variable pointing at the other
+node's server, and a wrong recorded server pid. What I could not do is reproduce the original two-namespace collision itself (no root here), so
+the check's ability to catch exactly that case rests on those three stand-ins plus the library source.
+
+**XGB "Could not get authority info" lines (decision).** Not suppressed: routed through the daemon's logger at DEBUG (`msg=xgb detail=...`). The
+message is normal when `~/.Xauthority` is absent (Xvfb and many setups), but the same logger also carries real transport errors ("read error is
+unrecoverable"), so silencing it entirely would hide those; the engine's own warning ("change events ended; polling instead") remains the
+user-facing report of a lost connection. A daemon-level test checks that no raw `XGB:` line appears and that the text is available at debug; the e2e
+daemons now run with a private empty HOME (also making them independent of the developer's `~/.config/clipshare`).
+
+**c2af933 is closed by construction and has NO deterministic test.** Deciding that a read is a new local copy and stamping it happen in one critical
+section (`claimLocalCopy`; the event path stamps inside its lock). The window it closes lies between two statements, so no test can open it. **A future
+refactor that splits "claim" and "stamp" into separate lock acquisitions would silently reopen the bug**: the existing tests would still pass.
+Anyone touching `claimLocalCopy`, `stampLocalCopyLocked`, `handleEvent` or `poll` must keep those steps in one critical section.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

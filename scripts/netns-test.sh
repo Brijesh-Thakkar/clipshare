@@ -343,19 +343,76 @@ scenario_negative_control() {
 PNG1_B64='iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAT0lEQVR4nGLRiGLgZxAgHrEw8AswMHxgYFAgkoRoUGBguMDAIABGBNhwG4gl4TZAjJkAY8BNRRdH8wNhNt39QBjhiQfs4qPxQAwJCAAA//8vO1sVB+QK5AAAAABJRU5ErkJggg=='
 PNG2_B64='iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAT0lEQVR4nGIJ2MLAzyBAPGJh4BdgYPjAwKBAJAnRoMDAcIGBQQCMCLDhNhBLwm2AGDMBxoCbii6O5gfCbLr7gTDCEw/YxUfjgRgSEAAA//+8jluXwS+5HgAAAABJRU5ErkJggg=='
 
-# start_xvfb <ns> <name>: private X server inside the namespace; sets DISP_<name>.
+# Why displays are numbered explicitly, and checked.
+#
+# Network namespaces isolate the NETWORK stack, not the filesystem. An X server listens on an abstract socket (which
+# IS per-namespace) AND on /tmp/.X11-unix/X<n> (a file, shared by every namespace). Different clients pick different
+# ones: libxcb (so xclip) prefers the abstract socket, but the daemon's pure-Go event connection (jezek/xgb) dials only
+# the file. With Xvfb's -displayfd, both namespaces' servers chose ":0": xclip talked to its own namespace's server while
+# the daemons' event connections both reached whichever Xvfb had bound the file last. That gave two nodes that looked
+# isolated and were not, and "text never crossed A -> B" had no possible answer.
+# So: every node gets a DISTINCT display number (picked free, high, never ":0" so the owner's real session cannot be
+# involved), and check_x_isolation refuses to run a scenario unless the two nodes provably use different X servers, by
+# the path the daemon uses as well as the one xclip uses. (A private mount namespace for /tmp/.X11-unix would also
+# isolate them structurally, but needs the daemons started under unshare; distinct numbers plus a verified check
+# achieve the same with the unmodified daemon, and the check turns any future mistake into a loud failure.)
+CHOSEN_DISPLAYS=()
+
+pick_display() { # -> a free display number, distinct from earlier picks, on stdout
+  local n
+  for n in $(seq 70 199); do
+    [ -e "/tmp/.X11-unix/X$n" ] || [ -e "/tmp/.X$n-lock" ] && continue
+    case " ${CHOSEN_DISPLAYS[*]:-} " in *" $n "*) continue ;; esac
+    CHOSEN_DISPLAYS+=("$n"); echo "$n"; return 0
+  done
+  return 1
+}
+
+# start_xvfb <ns> <name>: private X server inside the namespace on its own display; sets DISP_<name>, XVFB_PID_<name>.
 start_xvfb() {
-  local ns="$1" name="$2" f i
-  f="$TMP/display-$name"
-  : > "$f"
-  ip netns exec "$ns" sh -c 'exec Xvfb -displayfd 3 -nolisten tcp -screen 0 64x64x8 3>"$1"' sh "$f" >/dev/null 2>&1 &
+  local ns="$1" name="$2" n i
+  n="$(pick_display)" || { echo "no free display number" >&2; return 1; }
+  ip netns exec "$ns" Xvfb ":$n" -nolisten tcp -screen 0 64x64x8 >/dev/null 2>&1 &
+  printf -v "XVFB_PID_$name" '%s' "$!"
   PIDS+=("$!")
   for i in $(seq 1 50); do
-    [ -s "$f" ] && break
+    [ -S "/tmp/.X11-unix/X$n" ] && break
     sleep 0.2
   done
-  [ -s "$f" ] || { echo "Xvfb did not start in $ns" >&2; return 1; }
-  printf -v "DISP_$name" ':%s' "$(head -1 "$f")"
+  [ -S "/tmp/.X11-unix/X$n" ] || { echo "Xvfb did not start on :$n in $ns" >&2; return 1; }
+  printf -v "DISP_$name" ':%s' "$n"
+}
+
+# x_socket_owner <display-number>: the pid listening on the FILE socket the daemon's event connection dials.
+x_socket_owner() {
+  ss -xlnpH "src = /tmp/.X11-unix/X$1" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2
+}
+
+# check_x_isolation: the two nodes must use different X servers, by BOTH routes, or nothing below means anything.
+# Returns 0 if sound; prints why and returns 1 otherwise.
+check_x_isolation() {
+  local na="${DISP_A#:}" nb="${DISP_B#:}" ok=0 oa ob
+  if [ "${DISP_A:-}" = "${DISP_B:-}" ]; then echo "  harness precondition FAILED: both nodes use display ${DISP_A:-?}" >&2; return 1; fi
+
+  # Route 1, the FILE socket (what the daemon's XFixes connection dials): each display's socket must be served by the
+  # Xvfb that was started for it, and not by the other node's.
+  oa="$(x_socket_owner "$na")"; ob="$(x_socket_owner "$nb")"
+  if [ -z "$oa" ] || [ -z "$ob" ] || [ "$oa" = "$ob" ]; then
+    echo "  harness precondition FAILED: file sockets X$na/X$nb are served by pids '${oa:-none}'/'${ob:-none}' (expected two different X servers)" >&2; ok=1
+  elif [ "$oa" != "${XVFB_PID_A:-}" ] || [ "$ob" != "${XVFB_PID_B:-}" ]; then
+    echo "  harness precondition FAILED: X$na is served by pid $oa (started: ${XVFB_PID_A:-?}), X$nb by pid $ob (started: ${XVFB_PID_B:-?})" >&2; ok=1
+  fi
+
+  # Route 2, xclip's own path: a sentinel written on each node is read back there and ONLY there.
+  printf 'sentinel-A' | ip netns exec "$NS_A" env "DISPLAY=$DISP_A" timeout 5 xclip -selection clipboard -i >/dev/null 2>&1
+  printf 'sentinel-B' | ip netns exec "$NS_B" env "DISPLAY=$DISP_B" timeout 5 xclip -selection clipboard -i >/dev/null 2>&1
+  local ra rb
+  ra="$(ip netns exec "$NS_A" env "DISPLAY=$DISP_A" timeout 5 xclip -selection clipboard -o 2>/dev/null)"
+  rb="$(ip netns exec "$NS_B" env "DISPLAY=$DISP_B" timeout 5 xclip -selection clipboard -o 2>/dev/null)"
+  if [ "$ra" != "sentinel-A" ] || [ "$rb" != "sentinel-B" ]; then
+    echo "  harness precondition FAILED: sentinels read back as A='${ra}' B='${rb}' (each node must see only its own)" >&2; ok=1
+  fi
+  return "$ok"
 }
 
 # start_daemon_x11 <ns> <name> <bcast-dest> <display> <extra flags...>
@@ -402,6 +459,7 @@ diagnose_images() {
     echo "id: $(id -un) uid=$(id -u); sudo-user=${SUDO_USER:-none}"
     echo "tools: $(command -v Xvfb || echo 'Xvfb MISSING') $(command -v xclip || echo 'xclip MISSING')"
     echo "DISP_A=${DISP_A:-unset} DISP_B=${DISP_B:-unset}"
+    echo "X file-socket owners (pid): X${DISP_A#:}=$(x_socket_owner "${DISP_A#:}") (Xvfb started for A: ${XVFB_PID_A:-?}), X${DISP_B#:}=$(x_socket_owner "${DISP_B#:}") (started for B: ${XVFB_PID_B:-?})"
     echo "X sockets: $(ls /tmp/.X11-unix 2>&1 | tr '\n' ' ')"
     local ns d name
     for pair in "$NS_A:${DISP_A:-}:A" "$NS_B:${DISP_B:-}:B"; do
@@ -432,6 +490,7 @@ scenario_images() {
   : > "$TMP/A.log"; : > "$TMP/B.log"
   start_xvfb "$NS_A" A || { fail "no X server in A"; stop_daemons; return; }
   start_xvfb "$NS_B" B || { fail "no X server in B"; stop_daemons; return; }
+  if ! check_x_isolation; then fail "harness precondition: the two nodes do not have separate X servers; nothing in this scenario would be meaningful"; diagnose_images; stop_daemons; return; fi
   start_daemon_x11 "$NS_A" A "255.255.255.255:${UDP_PORT}" "$DISP_A" -pull-threshold "$threshold" -pull-settle 500ms
   start_daemon_x11 "$NS_B" B "255.255.255.255:${UDP_PORT}" "$DISP_B" -pull-threshold "$threshold" -pull-settle 500ms
   wait_listening A; wait_listening B

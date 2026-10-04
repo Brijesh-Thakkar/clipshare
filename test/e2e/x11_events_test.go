@@ -187,7 +187,8 @@ func startDaemonOnDisplay(t *testing.T, display string, extra ...string) (udp in
 
 	logs = &lockedBuffer{}
 	cmd := exec.Command(bin, args...)
-	cmd.Env = append(removeKeys(os.Environ(), "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"), "DISPLAY="+display)
+	// A private, empty HOME: no ~/.Xauthority and no ~/.config/clipshare/config.yaml of the developer's.
+	cmd.Env = append(removeKeys(os.Environ(), "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "HOME"), "DISPLAY="+display, "HOME="+t.TempDir())
 	cmd.Stdout, cmd.Stderr = logs, logs
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -279,5 +280,30 @@ func TestBackendSettingSelectsTheDetectionMode(t *testing.T) {
 				t.Fatalf("logged %q although %q was expected:\n%s", tc.not, tc.want, logs.String())
 			}
 		})
+	}
+}
+
+// The X protocol library prints its own diagnostics straight to stderr ("XGB: Could not get authority info ..."), which
+// showed up unlabelled in every daemon log and in the journal even though a missing ~/.Xauthority is normal (Xvfb, many
+// setups). They are routed through the daemon's logger at DEBUG instead, so they are still available, labelled and
+// levelled, but do not appear at the default level or as raw lines.
+func TestXLibraryDiagnosticsAreRoutedThroughTheDaemonLogger(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	display := privateXvfb(t)
+	_, logs := startDaemonOnDisplay(t, display) // debug level, empty HOME: there is no ~/.Xauthority
+
+	eventually(t, "the daemon to start watching with events", 10*time.Second, func() bool {
+		return strings.Contains(logs.String(), "mode=events")
+	})
+
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.HasPrefix(line, "XGB:") {
+			t.Fatalf("a raw X library line reached the log: %q", line)
+		}
+	}
+	if !strings.Contains(logs.String(), "level=DEBUG msg=xgb") {
+		t.Fatalf("the X library's diagnostic is not available at debug level:\n%s", logs.String())
 	}
 }

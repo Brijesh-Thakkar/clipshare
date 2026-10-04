@@ -53,7 +53,7 @@ func startPairOn(t *testing.T, screen string, extra ...string) *daemonPair {
 		}, extra...)
 		logs := &lockedBuffer{}
 		cmd := exec.Command(bin, args...)
-		cmd.Env = append(removeKeys(os.Environ(), "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"), "DISPLAY="+display)
+		cmd.Env = append(removeKeys(os.Environ(), "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "HOME"), "DISPLAY="+display, "HOME="+t.TempDir())
 		cmd.Stdout, cmd.Stderr = logs, logs
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)

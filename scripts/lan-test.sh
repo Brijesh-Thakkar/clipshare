@@ -119,7 +119,10 @@ cmd_run() {
   umask 077
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
-  trap 'exit 130' INT TERM
+  # bash defers a trap until the foreground pipeline ends, so a SIGTERM would be ignored while the daemon runs: run the pipeline
+  # in the background, wait for it, and have the trap stop its processes (a script that cannot be stopped cleanly also hangs
+  # whoever started it, which is what the one-host self-check did after PASSING).
+  trap 'pkill -P $$ 2>/dev/null; exit 130' INT TERM
   printf '%s\n' "$SECRET" > "$tmp/secret"
   : > "$LOG"
 
@@ -148,7 +151,8 @@ cmd_run() {
     -bcast-listen ":${PORT_UDP}" \
     -password-file "$tmp/secret" \
     -pull-threshold "${PULL}" \
-    -log-level debug 2>&1 | tee -a "$LOG"
+    -log-level debug 2>&1 | tee -a "$LOG" &
+  wait $!
 }
 
 

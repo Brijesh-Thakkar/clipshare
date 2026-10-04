@@ -16,14 +16,14 @@ TMP="$(mktemp -d)"; PIDS=(); FAIL=0
 cleanup() { if [ "$FAIL" -ne 0 ]; then mkdir -p /tmp/lan-selfcheck-logs && cp "$TMP"/*.log /tmp/lan-selfcheck-logs/ 2>/dev/null; echo "logs kept in /tmp/lan-selfcheck-logs"; fi; for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done; wait 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 
-xvfb() { # -> display on stdout
+xvfb() { # sets XDISP. (Not called in $(...): a subshell would lose PIDS+=, and the Xvfb would outlive the script.)
   local f="$TMP/d$1"; : > "$f"
   Xvfb -displayfd 3 -nolisten tcp -screen 0 64x64x8 3>"$f" >/dev/null 2>&1 &
   PIDS+=("$!")
   for _ in $(seq 50); do [ -s "$f" ] && break; sleep 0.2; done
-  echo ":$(head -1 "$f")"
+  XDISP=":$(head -1 "$f")"
 }
-DA="$(xvfb a)"; DB="$(xvfb b)"; export DA DB TMP
+xvfb a; DA="$XDISP"; xvfb b; DB="$XDISP"; export DA DB TMP
 echo "private displays: A=$DA B=$DB"
 
 # Two nodes on loopback that find each other by pointing their broadcasts at each other's discovery port.
@@ -37,8 +37,8 @@ sleep 2
 A() { DISPLAY=$DA LANTEST_LOG="$TMP/a.log" LANTEST_WAIT=60 ./scripts/lan-test.sh "$@"; }
 B() { DISPLAY=$DB LANTEST_LOG="$TMP/b.log" LANTEST_WAIT=60 ./scripts/lan-test.sh "$@"; }
 step() { # <label> <cmd...>
-  local label="$1"; shift
-  if "$@" >"$TMP/step.out" 2>&1; then echo "  ok    $label"; else echo "  FAIL  $label"; sed 's/^/        /' "$TMP/step.out" | tail -5; FAIL=$((FAIL + 1)); fi
+  local label="$1" t0; shift; t0=$(date +%s)
+  if "$@" >"$TMP/step.out" 2>&1; then echo "  ok    $label ($(( $(date +%s) - t0 ))s)"; else echo "  FAIL  $label"; sed 's/^/        /' "$TMP/step.out" | tail -5; FAIL=$((FAIL + 1)); fi
 }
 served() { grep -c 'served a fetch' "$TMP/$1.log" || true; }
 

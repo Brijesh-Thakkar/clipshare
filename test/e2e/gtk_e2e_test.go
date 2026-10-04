@@ -64,7 +64,11 @@ func gtkRun(t *testing.T, script, display string, timeout time.Duration, args ..
 // gtkOwn starts a GTK application that owns the clipboard (serving until the test ends).
 func gtkOwn(t *testing.T, script, display, mode, file string) {
 	t.Helper()
-	cmd := exec.Command("python3", script, mode, file)
+	args := []string{script, mode}
+	if file != "-" {
+		args = append(args, file)
+	}
+	cmd := exec.Command("python3", args...)
 	cmd.Env = gtkEnv(display)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -172,5 +176,47 @@ func TestGTKApplicationsExchangeImagesAndTextThroughTwoDaemons(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Clipboard managers (GNOME's, CopyQ, Klipper) take ownership of the clipboard whenever something is copied and
+// re-offer the same content. To ClipShare that is a new owner event for content it already has. If that were
+// treated as a new copy, two machines each running a manager could pass the same item back and forth forever.
+// gtkclip.py "manager" behaves like such a manager. After one user copy the traffic must STOP: the send count is
+// sampled once everything has converged and again after a quiet period; a ping-pong would add sends every
+// second, so the bound is not a timing coincidence.
+func TestClipboardManagersDoNotCauseAPingPong(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	script := gtkScript(t)
+	p := startPairOn(t, "1024x768x24", "-pull-threshold", "0")
+
+	for _, display := range []string{p.displayA, p.displayB} {
+		gtkOwn(t, script, display, "manager", "-")
+	}
+
+	sends := func() int {
+		return strings.Count(p.logsA.String(), "sent encrypted clipboard item") + strings.Count(p.logsB.String(), "sent encrypted clipboard item")
+	}
+
+	before := sends()
+	copyOnDisplay(t, p.displayA, "a copy made with managers running")
+	eventually(t, "B to receive the copy", 30*time.Second, func() bool {
+		return string(readOnDisplay(p.displayB, "UTF8_STRING")) == "a copy made with managers running"
+	})
+
+	time.Sleep(3 * time.Second) // let the managers' re-assertions settle
+	atRest := sends()
+	t.Logf("sends caused by the one copy: %d", atRest-before)
+	// One copy needs one send (A to B). Allow one more for a manager's legitimate re-assertion; a ping-pong
+	// shows up as dozens (45 with echo suppression disabled, measured).
+	if atRest-before > 2 {
+		t.Fatalf("one copy caused %d sends: the managers' re-assertions are being passed back and forth", atRest-before)
+	}
+
+	time.Sleep(15 * time.Second)
+	if later := sends(); later != atRest {
+		t.Fatalf("traffic did not stop: %d sends at rest, %d fifteen seconds later (a ping-pong between the managers)\nA:\n%s", atRest, later, p.logsA.String())
 	}
 }

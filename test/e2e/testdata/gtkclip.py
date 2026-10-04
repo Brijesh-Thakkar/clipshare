@@ -11,6 +11,8 @@ Gtk.Clipboard, the same API GTK applications use.
   gtkclip.py paste-text           paste text; print "sha256-of-utf8" (exit 3 if none)
   gtkclip.py describe FILE        print what paste-image would print for the image in FILE
   gtkclip.py targets              print the targets the current owner offers, one per line
+  gtkclip.py manager              behave like a clipboard manager: whenever another client copies text, read it
+                                  and take ownership of the clipboard with the same text; print "ready"
 """
 import hashlib
 import signal
@@ -63,6 +65,24 @@ def main(argv):
         if t is None:
             return 3
         print(hashlib.sha256(t.encode("utf-8")).hexdigest())
+    elif mode == "manager":
+        c = clip()
+        state = {"busy": False}
+
+        def on_change(_clipboard, _event):
+            # Gtk.Clipboard.get_owner() is None when the owner is another process.
+            if state["busy"] or c.get_owner() is not None:
+                return
+            text = c.wait_for_text()
+            if text is None:
+                return
+            state["busy"] = True
+            c.set_text(text, -1)  # re-assert ownership with the same content, as managers do
+            c.store()
+            GLib.idle_add(lambda: state.update(busy=False))
+
+        c.connect("owner-change", on_change)
+        serve()
     elif mode == "targets":
         ok, atoms = clip().wait_for_targets()
         if not ok:

@@ -431,7 +431,7 @@ main() {
       CGO_ENABLED=0 go build -o "$BIN" ./cmd/clipshare
     fi
   fi
-  "$BIN" -h 2>&1 | grep -q -- '-password-file' || { echo "$BIN is not a current build" >&2; exit 2; }
+  "$BIN" -h 2>&1 | grep -q -- '-pull-threshold' || { echo "$BIN is not a current build (no -pull-threshold flag): rebuild with CGO_ENABLED=0 go build -o bin/clipshare ./cmd/clipshare" >&2; exit 2; }
 
   make_fake_xclip
   log "namespaces: $NS_A ($IP_A)  $NS_B ($IP_B)  switch $NS_SW"

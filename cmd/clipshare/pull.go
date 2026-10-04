@@ -20,6 +20,9 @@ import (
 // repeatedly asks multiply memory use.
 const maxConcurrentFetchServes = 4
 
+// selfDeliveryReason is logged when a message carries this node's own sender label.
+const selfDeliveryReason = "message carries this node's own sender label (self-delivery)"
+
 // pullService is the daemon's side of debounced pull: it decides whether an outgoing item is sent inline
 // or announced, answers fetch requests for what it announced, and routes ref/data messages to the puller.
 // It is NOT lazy transfer; see docs/DECISIONS.md.
@@ -74,6 +77,10 @@ func (s *pullService) handle(ctx context.Context, remote net.Addr, msg protocol.
 			reject(err)
 			return true
 		}
+		if from == s.self {
+			reject(selfDeliveryReason)
+			return true
+		}
 		if ref.Size > uint64(s.maxContent) {
 			reject(fmt.Sprintf("announced item of %d bytes exceeds max-payload-size %d", ref.Size, s.maxContent))
 			return true
@@ -94,9 +101,13 @@ func (s *pullService) handle(ctx context.Context, remote net.Addr, msg protocol.
 		})
 
 	case protocol.TypeFetch:
-		token, _, err := wire.OpenFetch(s.cph, msg)
+		token, from, err := wire.OpenFetch(s.cph, msg)
 		if err != nil {
 			reject(err)
+			return true
+		}
+		if from == s.self {
+			reject(selfDeliveryReason)
 			return true
 		}
 		select {

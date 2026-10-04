@@ -241,6 +241,13 @@ func main() {
 				return
 			}
 
+			// A node never applies a message that carries its own sender label: that is its own message come
+			// back (the old "dials itself" bug, a reflection, a loop), not a copy made by a peer.
+			if from == senderID {
+				slog.Warn("rejected incoming clipboard message", "remote", remote.String(), "reason", selfDeliveryReason)
+				return
+			}
+
 			slog.Debug("decrypted clipboard item", "bytes", len(item.Data))
 
 			result, err := engine.ApplyRemote(ctx, item, from, syncengine.Meta{CopiedAt: copied.CopiedAt, Seq: copied.Seq})

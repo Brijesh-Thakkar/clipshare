@@ -25,8 +25,14 @@ type daemonPair struct {
 
 func startPair(t *testing.T, extra ...string) *daemonPair {
 	t.Helper()
+	return startPairOn(t, "64x64x8", extra...)
+}
 
-	p := &daemonPair{displayA: privateXvfb(t), displayB: privateXvfb(t)}
+// startPairOn is startPair with an explicit X screen ("1024x768x24" for toolkit applications).
+func startPairOn(t *testing.T, screen string, extra ...string) *daemonPair {
+	t.Helper()
+
+	p := &daemonPair{displayA: privateXvfbScreen(t, screen), displayB: privateXvfbScreen(t, screen)}
 
 	dir := t.TempDir()
 	bin := buildDaemon(t, dir)

@@ -24,7 +24,7 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y xclip xvfb
+          sudo apt-get install -y xclip xvfb python3-gi gir1.2-gtk-3.0
 
       - name: Check formatting
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
@@ -40,6 +40,8 @@ jobs:
           # The X11 backend tests start their own private Xvfb; if xclip/Xvfb are missing here the
           # job is misconfigured, so fail instead of skipping.
           CLIPSHARE_REQUIRE_X11: "1"
+          # GTK 3 (PyGObject) is installed above; a missing one must fail, not skip.
+          CLIPSHARE_REQUIRE_GTK: "1"
         run: xvfb-run -a go test -v -race ./...
 
   cross-compile:

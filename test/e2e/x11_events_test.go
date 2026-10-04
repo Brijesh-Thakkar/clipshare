@@ -23,6 +23,12 @@ import (
 // ambient $DISPLAY: on a desktop that is the real clipboard.
 func privateXvfb(t *testing.T) string {
 	t.Helper()
+	return privateXvfbScreen(t, "64x64x8")
+}
+
+// privateXvfbScreen is privateXvfb with an explicit screen. Toolkit applications (GTK) need a real 24-bit visual.
+func privateXvfbScreen(t *testing.T, screen string) string {
+	t.Helper()
 
 	missing := func(msg string) {
 		if os.Getenv("CLIPSHARE_REQUIRE_X11") != "" {
@@ -42,7 +48,7 @@ func privateXvfb(t *testing.T) string {
 	}
 	defer r.Close()
 
-	cmd := exec.Command("Xvfb", "-displayfd", "3", "-nolisten", "tcp", "-screen", "0", "64x64x8")
+	cmd := exec.Command("Xvfb", "-displayfd", "3", "-nolisten", "tcp", "-screen", "0", screen)
 	cmd.ExtraFiles = []*os.File{w}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("cannot start Xvfb: %v", err)

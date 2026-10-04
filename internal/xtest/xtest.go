@@ -248,6 +248,9 @@ func RequestPNG(t *testing.T, display string) (data []byte, usedIncr bool) {
 	}
 }
 
+// Served reports how many image/png requests the owner has received.
+func (o *IncrOwner) Served() int { return int(o.served.Load()) }
+
 // UsedIncr reports whether the owner answered a request by INCR.
 func (o *IncrOwner) UsedIncr() bool { return o.usedIncr.Load() }
 

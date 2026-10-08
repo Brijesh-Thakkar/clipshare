@@ -1625,6 +1625,17 @@ and the template's enforcement contact is a placeholder I did not fill with your
 **Test.** `cmd/clipshare/docs_test.go` requires both files, the Covenant's required sections and no leftover placeholder, requires the README to mention CONTRIBUTING, the Code of Conduct, SECURITY, LICENSE and THIRD_PARTY_LICENSES, and checks that every
 `scripts/`, `deployments/systemd/`, `docs/` and `benchmarks/` path named in CONTRIBUTING.md and README.md exists. Shown by naming a script that does not exist and by restoring the template placeholder.
 
+## 2026-10-08 — v1.0.0 prep: CI fixes (cross-compile targets, blocking netns job) and what the GitHub runs showed
+
+**Cross-compile.** linux/amd64 and linux/arm64, CGO-free; the darwin/arm64 build is dropped. Why it was there: it came in with the very first CI workflow (commits `51e16cc`/`b41101b`, before the X11 backend decision), not for any
+reason of its own; the daemon needs X11 and xclip, macOS is out of v1 scope, and a build that compiles but cannot work is a false assurance.
+**Netns job.** `continue-on-error` is removed as instructed. Reading the GitHub logs first showed that its "green" had SKIPPED scenarios 3-4 ("Xvfb and xclip ... not installed"): the job never installed them. So the green covered scenarios 1-2 and the
+negative control only. The job now installs xclip and xvfb, builds the X-isolation probe, and sets `NETNS_REQUIRE_X11=1`, which makes a missing tool a FAILURE in the harness instead of a skip. Scenarios 3-4 therefore run on a GitHub runner for the first time
+with this change; if they fail there for a runner-specific reason, the now-blocking job will say so on this branch's PR.
+**Does CI fail on a broken commit?** It does, and the runs prove it: the PRs for M3.5 and M3.6 and the merge to `main` of M3.6 and M4 FAILED in the `-race` step on `TestPollingReportsTheSameSkipOnce` (a race in my own test, fixed in `fa1438d`), while the same
+tree passed locally. `cmd/clipshare/ci_test.go` now pins the configuration: gofmt, `go vet ./...`, `go build`, `go test -race ./...` with `CLIPSHARE_REQUIRE_X11` and `CLIPSHARE_REQUIRE_GTK` set, both Linux architectures, no darwin, a blocking netns job
+that installs the tools; and it runs the formatting step's real command against an unformatted and a formatted file. Shown failing by removing `-race`, blanking a REQUIRE variable and putting the old settings back.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

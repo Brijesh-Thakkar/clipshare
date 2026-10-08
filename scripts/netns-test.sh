@@ -9,6 +9,7 @@
 #                                             # the test can actually fail. Set OLD_BIN=/path to use a
 #                                             # prebuilt pre-fix binary instead of building from git.
 #   sudo ONLY=3,4 ./scripts/netns-test.sh     # run only some scenarios (1 2 3 4 control)
+#   NETNS_REQUIRE_X11=1 ...                   # a missing Xvfb/xclip FAILS scenarios 3-4 instead of skipping them (CI sets this)
 #   sudo ./scripts/netns-test.sh cleanup      # remove leftovers from a killed run
 #
 # REQUIRES ROOT (network namespaces need CAP_SYS_ADMIN/CAP_NET_ADMIN). It never
@@ -503,6 +504,10 @@ scenario_images() {
   log "== ${title} =="
 
   if ! command -v Xvfb >/dev/null || ! command -v xclip >/dev/null; then
+    if [ -n "${NETNS_REQUIRE_X11:-}" ]; then
+      fail "Xvfb and xclip are required for the image scenarios and are not installed (NETNS_REQUIRE_X11 is set)"
+      return
+    fi
     log "  SKIPPED: Xvfb and xclip are required for the image scenarios (not installed)"
     return
   fi

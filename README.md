@@ -255,10 +255,13 @@ disables core dumps. Honest caveats, all verified by `deployments/systemd/system
 
 - The first group is enforced through the kernel (seccomp / no-new-privileges) and works
   everywhere. Clipboard sync was tested in both directions with all of it on.
-- `ProtectSystem`, `ProtectHome` and similar need a mount namespace. A *user* service
-  manager can only create one where unprivileged user namespaces are allowed. Where they
-  are restricted (for example Ubuntu 24.04 and later, via AppArmor) systemd **accepts
-  these settings and silently ignores them**. The test detects this and says so.
+- `ProtectSystem`, `ProtectHome`, `ProtectProc`, `ProcSubset`, `ProtectHostname`,
+  `ProtectKernelTunables` and `ProtectControlGroups` need a mount or UTS namespace. A *user*
+  service manager can only create one where unprivileged user namespaces are allowed. Where
+  they are restricted (for example Ubuntu 24.04 and later, via AppArmor) systemd **accepts
+  these settings and silently ignores them**; on a real install it logs, for example,
+  `ProtectHostname=yes is configured, but UTS namespace setup is prohibited ... ignoring`.
+  That line is expected on such systems, not a fault. The test detects this and says so.
 - `ProtectKernelModules`, `ProtectKernelLogs`, `ProtectClock` and a capability bounding set
   are intentionally absent: a user manager cannot apply them (the service would fail with
   status 218), and an unprivileged process has no such capabilities anyway.
@@ -280,8 +283,12 @@ The parts that need a real login session cannot be automated safely. After insta
 3. **Logout/login persistence:** confirm `systemctl --user is-enabled clipshare` says
    `enabled`, log out and back in, then check `is-active` says `active` without you doing
    anything. The service is tied to the graphical session, so it is expected to stop when you
-   log out, even with lingering enabled.
-4. **Reboot:** the same check after a reboot and login.
+   log out, even with lingering enabled. (Verified once, on GNOME on Ubuntu, with
+   `Linger=yes`: the user manager survived the logout, the service still stopped and then
+   started again with a new `InvocationID` after login. A system with `Linger=no` has not been
+   tried.)
+4. **Reboot:** the same check after a reboot and login. (Verified once, same machine: active
+   after the reboot with a new `InvocationID` and no `ERROR` lines in that boot's journal.)
 5. **Journal sanity:** `journalctl --user -u clipshare -n 30` shows lines such as
    `level=INFO msg="clipshare listening on ..."` with the identifier `clipshare`; the
    `-p warning` filter is empty during normal operation. Copy a distinctive string, wait a

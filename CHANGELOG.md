@@ -46,13 +46,13 @@ window or tray icon: its log is the only way it talks to you. Out of scope for t
 - Only plain text and PNG sync. HTML/rich text, file lists and images offered only as BMP/JPEG/TIFF are not carried (the log says so). GTK rewrites CR and CRLF to LF in the text it serves.
 - Supported and tested: Ubuntu with GNOME (Wayland session, XWayland clients). Other desktops and compositors are untested. There is no native Wayland backend.
 - No compression (measured and declined: `docs/MEASUREMENTS.md` section 6). Nothing is encrypted at rest; the daemon keeps the password in memory.
-- Mount-namespace sandbox directives in the unit (`ProtectSystem`, `ProtectHome`, ...) are accepted but **silently ignored** by user managers on systems that restrict unprivileged user namespaces (Ubuntu with AppArmor, as tested); seccomp and no-new-privileges are verified to be enforced.
+- Mount-namespace sandbox directives in the unit (`ProtectSystem`, `ProtectHome`, `ProtectHostname`, ...) are accepted but **silently ignored** by user managers on systems that restrict unprivileged user namespaces (Ubuntu with AppArmor, as tested); seccomp and no-new-privileges are verified to be enforced.
 
 ### What has only been verified on one machine
 
 - **Two real machines (Gate A): not done.** Discovery by broadcast across a real router or access point, Wi-Fi client isolation, firewalls, NAT, real latency and loss, and the acknowledgement path between two real hosts are unverified.
 - Network namespaces (`scripts/netns-test.sh`, scenarios 1 to 4 and the negative control) passed on the owner's machine on 2026-10-04 on real root namespaces: two network stacks and two X servers on one kernel. That run predates the acks, the silent-failure work and the retry cap.
-- The systemd unit was run under the real user manager of one Ubuntu machine, with a private X server; logout/login and reboot persistence were **not** tested.
+- The systemd unit was run under the real user manager of one Ubuntu machine (GNOME), with a private X server; logout/login and reboot persistence were tested once there, with `Linger=yes` set (the service is bound to the graphical session and restarts with it). A system with `Linger=no`, and any other desktop, are untested.
 - Real applications: GTK 3 (through PyGObject) and hand-written X11 clients (INCR, stalled owners, clipboard managers). **Not tested:** Qt applications, Firefox, Chromium, LibreOffice, a real clipboard-manager daemon, any Wayland-native application. Manual checklist: `docs/REAL_APPS.md`.
 - Performance numbers (`docs/MEASUREMENTS.md`) are from one machine on loopback; wire throughput in the compression analysis is assumed, not measured.
 - CI runs the whole suite under the race detector on GitHub's runners; the network-namespace job runs there too.

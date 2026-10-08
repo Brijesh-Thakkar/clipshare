@@ -3,10 +3,9 @@
 All notable changes to ClipShare. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 > **About the version number.** A tag `v1.0.0` ("Initial stable release", 2026-09-30) was published before any of the work below: it is the original, unhardened code. Everything in this release is
-> incompatible with it (different wire protocol, different command-line flags, different security model), so it cannot reuse that number without rewriting a published tag, and under semantic versioning
-> it is a new major version. **The number of this release is the owner's decision and is not made here** (`docs/RELEASE-SCOPE.md`, D3). Until it is, this section is called "Unreleased".
+> incompatible with it (different wire protocol, different command-line flags, different security model), so it is a new major version: **2.0.0**. The old tag is left as it is; do not use it.
 
-## [Unreleased]: the first hardened release
+## [2.0.0] - unreleased: the first hardened release (date to be set when the tag is made)
 
 **Gate A has NOT been passed.** `scripts/lan-test.sh`, the test on two real machines, has never been run on real hardware (there has been no second machine). Everything below was verified on one machine, in network
 namespaces on one kernel, with fake peers, or on loopback. See "What has only been verified on one machine".

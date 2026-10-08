@@ -162,7 +162,7 @@ figure of section 3 (about 10 ms per MiB end to end) was measured, and it includ
 renderings, not a real desktop; the photographs are two images). Single-threaded, one machine, sequential model (overlapping compression with sending would help slightly). The distribution of real clipboard
 sizes was not measured; if most copies are a few hundred bytes (likely), compression is irrelevant to nearly all of them. Compressed sizes include no protocol overhead.
 
-**Recommendation: not worth building for v1.0.0** (details and reasoning in `DECISIONS.md`, "M4 measurement"). It gains tens of milliseconds, only on slow links, only for the rarest large text payloads, and nothing for photographic images,
+**Recommendation: not worth building for v2.0.0** (details and reasoning in `DECISIONS.md`, "M4 measurement"). It gains tens of milliseconds, only on slow links, only for the rarest large text payloads, and nothing for photographic images,
 at the price of a new dependency (or a 3-4x worse algorithm), a new attack surface (decompression bombs, a compress-then-encrypt side channel to analyse) and a larger test matrix.
 
 ## 7. Idle memory and the Argon2id derivation (2026-10-08)

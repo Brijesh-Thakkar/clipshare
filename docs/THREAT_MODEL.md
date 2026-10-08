@@ -123,4 +123,4 @@ version is reported to the operator from an authenticated beacon, so the report 
 
 Noise_XX with per-device static keys and human-verified pairing would remove
 items 1–3 (per-device identity, revocation, forward secrecy) and the shared
-password brute-force surface. It is explicitly out of scope for v1.
+password brute-force surface. It is explicitly out of scope for v2.0.0.

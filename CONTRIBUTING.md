@@ -6,7 +6,7 @@ short. Be kind: everyone taking part is bound by the [Code of Conduct](CODE_OF_C
 ## Where things are
 
 `README.md` (what it does, flags, install), `docs/WIRE.md` (the wire protocol), `docs/THREAT_MODEL.md` (what is and is not protected), `docs/DECISIONS.md` (the append-only log of every design
-decision and why), `docs/STATUS.md` (current state, standing rules, what is unverified), `docs/RELEASE-SCOPE.md` (what v1.0.0 is and is not), `docs/MEASUREMENTS.md` (numbers, with conditions).
+decision and why), `docs/STATUS.md` (current state, standing rules, what is unverified), `docs/RELEASE-SCOPE.md` (what v2.0.0 is and is not), `docs/MEASUREMENTS.md` (numbers, with conditions).
 Code: `cmd/clipshare` (the daemon), `pkg/*` (clipboard, config, crypto, discovery, protocol, sdnotify, secret, sync, transport, wire), `internal/xtest` (test-only X11 clients), `test/e2e` (daemon-level tests).
 
 ## Build and run the tests
@@ -68,7 +68,7 @@ Other checks (run the ones your change can affect):
 2. Branch from an up-to-date `main` (`git checkout main && git pull --ff-only`), one topic per branch and per pull request. Do not push to `main`; the maintainer merges pull requests.
 3. CI must be green: formatting, `go vet`, build, `go test -race ./...` (with the X11, GTK and bubblewrap prerequisites required), linux/amd64 and linux/arm64 cross-compilation, and the network-namespace test.
 4. Describe what changed and why, what you ran, and what you could **not** verify (a different desktop, real hardware). Review comments are about the change, never the person.
-5. Protocol changes (anything in `docs/WIRE.md`) need an explicit compatibility argument: v1.x speaks wire protocol version 3, and an incompatible change needs a new version and a major release.
+5. Protocol changes (anything in `docs/WIRE.md`) need an explicit compatibility argument: v2.x speaks wire protocol version 3, and an incompatible change needs a new version and a major release.
 
 ## Reporting bugs
 

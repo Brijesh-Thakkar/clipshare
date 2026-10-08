@@ -192,7 +192,7 @@ func TestPasswordFileIsCarriedSeparatelyFromConfig(t *testing.T) {
 	}
 }
 
-// BREAKING in v1.0.0: -password is gone (the secret was visible to every local user in ps, /proc/PID/cmdline and the shell history).
+// BREAKING in v2.0.0: -password is gone (the secret was visible to every local user in ps, /proc/PID/cmdline and the shell history).
 // Whoever still passes it must be told exactly what to use instead, in every spelling the flag package would have accepted, and the
 // secret they typed must not be echoed back. It must not be confused with -password-file.
 func TestTheRemovedPasswordFlagSaysWhatToUseInstead(t *testing.T) {

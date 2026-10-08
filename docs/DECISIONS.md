@@ -1636,6 +1636,17 @@ with this change; if they fail there for a runner-specific reason, the now-block
 tree passed locally. `cmd/clipshare/ci_test.go` now pins the configuration: gofmt, `go vet ./...`, `go build`, `go test -race ./...` with `CLIPSHARE_REQUIRE_X11` and `CLIPSHARE_REQUIRE_GTK` set, both Linux architectures, no darwin, a blocking netns job
 that installs the tools; and it runs the formatting step's real command against an unformatted and a formatted file. Shown failing by removing `-race`, blanking a REQUIRE variable and putting the old settings back.
 
+## 2026-10-08 — v1.0.0 prep: the release script and release notes; and the version number problem (owner decision D3)
+
+**`scripts/build-release.sh [VERSION [OUTDIR]]`** builds linux/amd64 and linux/arm64 tarballs (CGO-free, `-trimpath`, version/commit/date stamped by the README's `-ldflags` command), each holding the binary, LICENSE, THIRD_PARTY_LICENSES,
+README, CHANGELOG, SECURITY and the systemd unit and installer, with sorted, owner-normalised tar contents, plus `SHA256SUMS`. It refuses to run if any of those files is missing, and does not tag, upload or publish. A test builds both,
+checks the contents, runs the amd64 binary's `-version`, and corrupts a tarball to prove `sha256sum -c` catches it. **`CHANGELOG.md`** states in its first lines that Gate A was not passed, then what works, the BREAKING changes, the known
+limitations and what has only been verified on one machine.
+**The version number cannot be v1.0.0.** While writing the notes I found that a tag `v1.0.0` ("Release v1.0.0: Initial stable release of ClipShare", 2026-09-30, commit `240fd92`, the original unhardened code) has been public on `origin` since before
+this work. The release prepared here is incompatible with it (wire protocol, the removed flag, the key derivation), so under semantic versioning it is a new MAJOR version, and reusing `v1.0.0` would mean rewriting a published tag, which is off limits.
+I did not choose a number: the notes call the section "Unreleased", user-visible strings no longer say "removed in v1.0.0" (they say "has been removed"), and RELEASE-SCOPE gained decision D3 with a recommendation (`v2.0.0`).
+Documents that still use "v1.0.0" as the name of this release (RELEASE-SCOPE's title, STATUS, older DECISIONS entries) are the owner's to rename once the number is decided; I left them rather than guess.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

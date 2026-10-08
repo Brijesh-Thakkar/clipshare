@@ -146,7 +146,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(git describe 
 ./bin/clipshare -version    # clipshare v1.0.0 (commit abc1234, built 2026-..., go1.26, protocol 3)
 ```
 
-A plain `go build` works too and reports `dev` and `unknown`.
+A plain `go build` works too and reports `dev` and `unknown`. `scripts/build-release.sh [VERSION [OUTDIR]]` builds the linux/amd64 and linux/arm64 tarballs (binary, `LICENSE`, `THIRD_PARTY_LICENSES`, README, changelog, systemd files) and `SHA256SUMS`; it does not tag or publish anything.
 
 ---
 

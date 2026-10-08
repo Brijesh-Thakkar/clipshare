@@ -58,7 +58,7 @@ Two decisions that must be made before the tag because they cannot be undone aft
 | # | Decision | Recommendation |
 |---|---|---|
 | D1 | The deprecated `-password` flag (secret visible in `ps` and shell history) | **DECIDED AND DONE**: removed. Passing it is an error that says what to use. Config validation already refuses a password in YAML |
-| D2 | Compression: build it for 2.0 or declare it v2.x | See the M4 measurement in `MEASUREMENTS.md` section 6 and `DECISIONS.md`; the default if undecided is **post-2.0** |
+| D2 | Compression: build it for 2.0 or declare it v2.x | **DECIDED AND DONE (owner, 2026-10-08): post-2.0**, per the M4 measurement (`MEASUREMENTS.md` section 6, `DECISIONS.md`). Nothing to build for the tag |
 | D3 | **The version number.** A tag `v1.0.0` ("Initial stable release", 2026-09-30, the original unhardened code at `240fd92`) is already published on `origin`, and this release is incompatible with it (wire protocol, removed flag, key derivation) | **DECIDED by the owner (2026-10-08): `v2.0.0`.** The old tag stays untouched. The GitHub Release for the old tag needs a warning paragraph pointing at v2.0.0 (see `DECISIONS.md`, "Renamed to v2.0.0"). Still the owner's: creating the tag and the release, and the final date in `CHANGELOG.md` |
 
 ## 4. Deferred findings: which ones block the tag

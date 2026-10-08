@@ -1303,6 +1303,234 @@ owns the clipboard through its own xclip process, a fallback read-path test cann
 commit rather than an amend (the wiring correction), and the transport single-reply test was strengthened after I found my
 own mutation check of it had been invalid (the mutant did not compile and the filter hid it).
 
+## 2026-10-04 — M3.5 verification debt: INCR, real applications, Gate A script, fuzzing, measurements, clock drift
+
+**Why this milestone exists.** Three times a unit-level test or an unchecked mutation passed while the truth was elsewhere. M3.5
+closes what could be closed on one machine and says exactly what could not. New standing rules (STATUS.md section 5): a claim about
+cross-process behaviour needs a daemon-level or e2e test, and a mutation check counts only if the mutant compiled AND failed a named test.
+
+**INCR (item 2).** The daemon itself never speaks the X selection protocol for data; `xclip` does, in both directions, so "does the
+code handle INCR" reduces to "does xclip, with owners and requestors that are not xclip". Shown, not assumed, with a hand-written ICCCM
+owner/requestor (`internal/xtest`) that forces INCR and records that it did: a 6 MiB PNG served by INCR is read back identical; the
+daemon's 6 MiB write is pasted intact by a foreign requestor and xclip as owner was OBSERVED answering by INCR; GTK serves a 2.9 MB image
+(INCR in practice) through two daemons; the size cap holds during an incremental transfer. **One real bug found and fixed:** an owner that
+starts INCR and then stalls blocked xclip and therefore the watcher goroutine (which has the daemon's deadline-free context), so no later
+copy would ever be noticed. `x11.Clipboard.Timeout` (default 20 s) now bounds every xclip run; proven at daemon level (the daemon
+recovers and syncs the next copy; with a 24 h timeout the test fails). Limits not covered: an INCR transfer from a real browser or Qt
+application; items above `max-payload-size` (10 MiB) are refused anyway.
+
+**Real applications (item 1).** Genuine GTK 3 programs (PyGObject, `Gtk.Clipboard`) are producers and consumers through two real daemons,
+including a program that behaves like a clipboard manager (`docs/REAL_APPS.md` has the risk table and the manual checklist). Findings:
+(1) GTK rewrites CR/CRLF to LF in text it serves (toolkit behaviour; found because a CRLF test string lost a byte; confirmed with raw xclip);
+(2) a clipboard manager re-asserting ownership caused 44 sends instead of 1 when the echo suppression was disabled, and exactly 1 with it
+(so the suppression is load-bearing, and the first version of this test, which only checked that traffic eventually stopped, passed against
+that mutant); (3) an image offered only as BMP/JPEG/TIFF is ignored without any message. Not testable here: Qt (no bindings), browsers,
+Wayland-native clients, a real manager daemon.
+
+**Gate A script (item 3).** `scripts/lan-test.sh` now covers short text, 1 MiB text, ~2 MB PNG (announce/fetch and INCR), tiny PNGs (inline) and a
+burst (one fetch), with SHA-256 PASS/FAIL per item and a `report` with explicit pass criteria. `scripts/lan-test-selfcheck.sh` runs the whole
+matrix on one host through the script itself (two daemons, two Xvfb, real xclip) so the first two-machine run is not the first run of the
+script; it found three bugs of mine (pipefail+SIGPIPE, an unbounded `xclip -o`, quoting) and fails when the pull path is not exercised
+(`LANTEST_PULL=0`). It is not Gate A.
+
+**Fuzzing (item 4).** Round 1, 2026-10-04 06:15-07:20, six targets in parallel, `-parallel 1` each, 65 minutes each (3900 s), on the
+dev machine (the first attempt, started the evening before, was lost to a reboot with its logs, and counts for nothing):
+
+| target | executions | corpus entries found | findings |
+|---|---|---|---|
+| FuzzParseHeader (`pkg/protocol`) | 155,750,411 | 16 | none |
+| FuzzReadMessage (`pkg/protocol`) | 141,623,242 | 30 | none |
+| FuzzParseBeacon (`pkg/discovery`) | 85,512,153 | 513 | none |
+| FuzzOpenPullMessages (`pkg/wire`) | 106,572,080 | 36 | none |
+| FuzzDecrypt (`pkg/crypto`) | 30,806,112 | 9 | none |
+| FuzzRoundTrip (`pkg/crypto`) | 12,170,170 | 15 | none |
+
+Round 2 (125 minutes each) is recorded in the entry of 2026-10-04 on the first real-namespace run. "No finding" is the absence of a crash or invariant violation in the
+inputs tried, not a proof; the fuzz targets only reach the parsers, not the transport or daemon.
+
+**Measurements (item 5).** `docs/MEASUREMENTS.md` sections 3-4: inline transfer is about 10 ms per MiB on loopback (22 ms for 1 MiB, 89 ms
+for 8 MiB); with announce/fetch the latency is the settle delay plus 3-36 ms of fetch (default 2 s settle, so an image appears about two
+seconds after the copy); under a one-copy-per-2-s image workload events cost 3-7x less CPU than polling. Loopback only.
+
+**Clock drift: what a user actually experiences (verified with a real daemon).** Beacons and messages both use a +/-60 s window, so the
+thresholds coincide:
+1. *A peer whose clock is more than 60 s off is never discovered, and NOTHING says so.* An authenticated beacon outside the window is dropped
+   with no log line at any level (shown: genuinely signed beacons 5 minutes in the past and future leave the daemon "holding" a copy with
+   `peers_known=0` and no warning; the same peer with a correct clock is then found). **This is a silent failure and a papercut worth fixing:**
+   the user sees a daemon that runs and syncs with nobody. Proposed fix (not done): report an authenticated-but-stale beacon at WARN, throttled
+   per host, with the measured skew ("peer X has a clock about N s off; sync needs under 60 s"), worded to allow for a replayed old beacon (a
+   LAN attacker can replay a captured beacon to trigger the warning, which costs nothing but a misleading line).
+2. *If the skew appears after discovery* (an NTP step, a suspend/resume), the receiver rejects the message at WARN with
+   `message timestamp outside accepted window (check clocks on both machines)`; the SENDER sees a successful send and no error, so the
+   problem is visible only in the receiver's log.
+3. *Below 60 s but nonzero,* newest-copy-wins is biased towards the machine whose clock runs ahead: its copies win conflicts made within that
+   skew of the other machine's. The user sees, rarely, a copy of theirs replaced by the other machine's older one; the daemon logs
+   `kept a newer copy; ignored an older remote item` (INFO) on the machine that ignored it. A forged future copy time is refused beyond 60 s.
+`lan-test.sh` prints both machines' epoch times and `run` warns about this, because Gate A is exactly where it would bite.
+
+**Papercuts found and NOT fixed (named, to be scheduled).**
+- A copy larger than `max-payload-size` is silently not synced (verified: no log line at debug level). The cause is the existing deferred
+  finding that the engine swallows clipboard read errors. 4K screenshots can exceed 10 MiB.
+- An image offered only in an unsupported format is silently ignored.
+- Clock drift beyond 60 s fails silently at discovery (above).
+- A copied password is synced like any other text; the "do not record" hints of password managers are not honoured.
+
+## 2026-10-04 — First real-namespace run of the netns harness: a read/apply race, and what it taught about the harness
+
+The owner ran `sudo ./scripts/netns-test.sh --negative-control` on real root namespaces for the first time.
+
+**Bug 1 (real, fixed in `447db03`): a clipboard read that raced with a remote apply was reported as a new local copy.** The watcher read the
+clipboard outside the engine lock and judged it afterwards. If a remote item was applied in between, the stale read had a different hash, was stamped
+as a NEW local copy (newer than the remote item) and sent to peers: it overwrote the item on the sender, or made the receiver skip its pending
+fetch as "older". That is why scenario 1's 1 MiB check failed while the identical scenario 2 passed (the window is one xclip read; pure timing). The
+fix counts remote applies and discards any read that overlapped one. Proven with deterministic unit tests (polling and events), and a daemon-level test
+with a fake xclip whose reads take 300 ms; with the check disabled both machines end up holding the PREVIOUS item. The owner's re-run confirmed
+scenarios 1 and 2 pass all seven checks.
+**Audit of the same bug class (check-then-act across separate lock acquisitions).** Found and fixed one more instance: deciding "this read is a new
+local copy" and stamping it were two lock acquisitions, so a remote apply landing between them could leave a stale copy stamped newer; both are now
+one critical section (`claimLocalCopy`; the event path stamps inside its existing lock). This one has no deterministic test (the window is between
+two statements); it is closed by construction and by the existing conflict tests. Checked and found sound: `ApplyRemote` re-checks inside its lock after
+the puller's `Newer` pre-check; the dispatcher sends and holds under one lock; `Snapshots` and the puller's generation check are locked. Residual,
+not fixed: `x11.ownWrites` suppresses the FIRST selection event within 3 s of a Write; if a Write succeeds but its event never arrives, a genuine user
+copy within 3 s would be taken for it (rare; the cost is one lost copy).
+
+**Self-delivery (fixed).** Nothing on the send or receive path compared a message's sender label with the node's own, so a message reflected back to
+its sender would have been applied. Clip, ref and fetch from the node's own label are now refused and logged, with daemon-level and unit proof.
+
+**Harness lesson (cost two rounds of confusion).** The failure report printed whatever `A.log`/`B.log` held LAST, which was always the negative control's
+output: the pre-fix daemon sending to `:9090` (itself) while the other node stays silent is exactly what that scenario expects. Logs are now saved per
+scenario, only failed scenarios' logs are printed under their own heading, and the control's output is printed only if the control itself failed. The new
+labelling had a bug of its own (an extra argument) that a one-host dry run caught before it shipped. The 1 MiB check now says never-arrived /
+truncated / hash-mismatch. Scenarios 3 and 4 (images, announce/fetch between namespaces) FAILED at "text never crossed A -> B" on the owner's
+machine with the prerequisites present; their cause is **not yet known**, and diagnostics (X server and xclip state per namespace) now print on that failure.
+Do not infer anything about them from the control's output.
+
+**Fuzz round 2 (M3.5 item 4), 2026-10-04 07:37-13:18, 125 minutes per target, six targets in parallel, `-parallel 1` each:**
+
+| target | executions | corpus entries | findings |
+|---|---|---|---|
+| FuzzParseHeader | 309,271,056 | 17 | none |
+| FuzzReadMessage | 280,097,862 | 31 | none |
+| FuzzOpenPullMessages | 212,337,377 | 46 | none |
+| FuzzParseBeacon | 168,818,809 | 561 | none |
+| FuzzDecrypt | 60,856,720 | 10 | none |
+| FuzzRoundTrip | 23,972,510 | 17 | none |
+
+Together with round 1 (65 minutes each) that is about 3 hours 10 minutes per target and no finding. Corpora are not committed.
+
+## 2026-10-04 — Scenarios 3/4 were a harness bug: network namespaces do not isolate the X socket FILE
+
+**Cause (found from the owner's diagnostics, confirmed in the library source).** Both nodes' X servers were started with `Xvfb -displayfd`, and
+each namespace chose display `:0`. An X server listens on an abstract socket (per network namespace) AND on the file `/tmp/.X11-unix/X0` (one
+filesystem, shared by every namespace). `xclip` (libxcb) prefers the abstract socket, so it reached its own namespace's server; the daemon's
+change-event connection (`jezek/xgb`, which dials only the file; `conn.go:201`) reached whichever Xvfb had bound the file last. The nodes
+looked isolated and shared an event source, so "text never crossed A -> B" had no possible answer. The daemon and the network path were fine
+(A sent, B received and decrypted, as the owner observed). This is a harness defect; no production code was changed for it.
+**Fix.** Each node gets an explicit, distinct, free display number (70 and up, never `:0`, so a real session cannot be involved). `check_x_isolation`
+runs before any image scenario and refuses to proceed unless (1) the two displays differ, (2) the FILE socket of each display is served by the Xvfb
+that was started for that node (checked with `ss -xlnp`: the route the daemon uses), and (3) a sentinel written on each node reads back only there
+(the route xclip uses). I chose numbering plus a verified check over a private mount namespace for `/tmp/.X11-unix`: both give structural isolation,
+but the mount namespace needs the daemons started under `unshare`, whereas numbering works with the unmodified daemon and the check turns any
+future mistake into a loud failure. The check was shown to fail for: equal display numbers (the original bug), a node variable pointing at the other
+node's server, and a wrong recorded server pid. What I could not do is reproduce the original two-namespace collision itself (no root here), so
+the check's ability to catch exactly that case rests on those three stand-ins plus the library source.
+
+**XGB "Could not get authority info" lines (decision).** Not suppressed: routed through the daemon's logger at DEBUG (`msg=xgb detail=...`). The
+message is normal when `~/.Xauthority` is absent (Xvfb and many setups), but the same logger also carries real transport errors ("read error is
+unrecoverable"), so silencing it entirely would hide those; the engine's own warning ("change events ended; polling instead") remains the
+user-facing report of a lost connection. A daemon-level test checks that no raw `XGB:` line appears and that the text is available at debug; the e2e
+daemons now run with a private empty HOME (also making them independent of the developer's `~/.config/clipshare`).
+
+**c2af933 is closed by construction and has NO deterministic test.** Deciding that a read is a new local copy and stamping it happen in one critical
+section (`claimLocalCopy`; the event path stamps inside its lock). The window it closes lies between two statements, so no test can open it. **A future
+refactor that splits "claim" and "stamp" into separate lock acquisitions would silently reopen the bug**: the existing tests would still pass.
+Anyone touching `claimLocalCopy`, `stampLocalCopyLocked`, `handleEvent` or `poll` must keep those steps in one critical section.
+
+## 2026-10-04 — The isolation check itself was wrong (ss cannot see other namespaces' unix sockets); replaced by a probe over the daemon's own route
+
+The distinct-display fix worked on the owner's machine (A and B each answered their own TARGETS query and probes), but the precondition aborted both
+scenarios: it reported the socket files "served by pids none/none". Cause: unix sockets are per NETWORK namespace for listing purposes, so `ss` run
+from the host namespace could not see sockets created inside the nodes' namespaces. The check failed in the environment it guards because it had only
+ever been tested outside it (one host, no namespaces): **lesson recorded: a check tested only outside the environment it guards can fail in the
+environment it guards**; every stand-in failure I tried failed "as intended" and none of them exercised the namespace case.
+**Choice.** Not `ss` inside each namespace and not /proc inode matching: both only INFER who owns a socket. What matters is the route the daemon uses
+(the socket file, via xgb) and that is directly testable: `internal/xtest/cmd/xprobe` is a ~40-line xgb client, run inside each node's namespace, that
+reports whether the CLIPBOARD selection has an owner on a display. With only node A holding a sentinel, A's file socket must report an owner and B's must
+not; a B whose socket file led to A's server would report A's owner. The xclip-route sentinel check (each node reads back only its own) stays as the second
+hard check. Verified on one host against the ORIGINAL bug's exact shape (B's socket file replaced by a symlink to A's server while B's abstract socket still
+reaches its own): FAILED, as it should. Still not verified: the check inside real namespaces (that is the owner's next run).
+**Three distinguishable outcomes**, because conflating them produced the confusing result: (1) servers genuinely SHARED (same display number, the file
+route reaching the other node's server, or the xclip route reading the wrong sentinel): scenario aborts with a message that says so; (2) the daemon-route
+probe COULD NOT RUN (xprobe missing or failing): reported as "could not be fully checked, not a finding about the servers", the xclip-route check and the
+distinct numbers stand, and the scenario continues with a WARN; (3) verified. When a scenario aborts before starting daemons, the FAIL line says so
+and the empty logs are labelled ("no daemon was started in this scenario") instead of looking like daemons that failed to log.
+
+## 2026-10-04 — M3.5 closed: netns scenarios 3/4 verified; what the chase taught
+
+The owner's run on real root namespaces: scenarios 1-4 and the negative control all pass (7/7 on 3 and 4, isolation verified over the daemon's own route,
+no fallback warning). Images, debounced pull and inline work across separate network stacks and separate X servers, both directions, PNGs byte-identical.
+**This is still NOT Gate A**: two namespaces on one kernel are not two machines (no Wi-Fi isolation, routers, firewalls, NAT, loss, other OSes, or a real desktop).
+
+**Scenarios 3/4 were never a daemon bug.** They were two stacked harness defects: a shared X socket FILE (network namespaces do not isolate the filesystem), then an
+isolation check that could not see namespaced unix sockets. **But chasing them produced three real production fixes**: the read/apply race (`447db03`), the second
+read-outside-lock instance (`c2af933`) and the missing self-delivery check. Lesson: **a failing integration test is worth debugging properly even when the fault turns
+out to be in the test, because the investigation path crosses real code.** (And the first of those fixes came from reading logs of a PASSING scenario.)
+
+**General principle (from the ss-versus-xprobe decision): verify what the system actually does rather than inferring it from the outside.** `ss` and /proc infer who
+owns a socket; `xprobe` exercises the same connection route the daemon uses. Prefer a probe that takes the production path over an inspection that reasons about it, and
+test every check inside the environment it guards, not beside it.
+
+## 2026-10-04 — M3.6 silent failures: audit of every path that discards a copy, and what was done
+
+**Principle.** The daemon has no UI: a log line is the only channel the user has. Anything that silently discards a copy, or lets a sender think a
+copy arrived when it did not, is a bug whether or not the code works as designed (STATUS.md, standing rules).
+
+**Audit.** Every path that drops, refuses or skips something, and its state before and after:
+
+| Path | Before | Now |
+|---|---|---|
+| Authentic beacon outside the +/-60 s window (clock drift) | dropped, no log at any level | WARN, throttled per host: peer, size and direction of the skew, "or a replayed old beacon", enable NTP |
+| Beacon that parses but fails authentication (different password) | dropped silently | WARN, throttled: likely cause is a different password |
+| Authentic peer refused because the 64-entry table is full | dropped silently | WARN, throttled |
+| Local copy larger than max-payload-size | engine swallowed the read error; silent | WARN with the limit and the flag to raise |
+| Local copy in a format we do not carry (BMP, JPEG, file list) | backend said "empty"; silent | INFO naming the offered formats; backend returns NoSupportedFormatError; the unit test that pinned ErrEmpty was rewritten |
+| Clipboard unreadable (xclip down, stalled owner), invalid image | swallowed | WARN with the reason; polling reports a given skip once and re-arms after a successful read |
+| Copy made with no peer known | DEBUG hold line | INFO once per episode, with a hint |
+| Held copy expires (reached nobody) | DEBUG | WARN with a checklist |
+| Inbound message over this node's limit (sender configured larger) | DEBUG "invalid frame"; the sender saw success | throttled WARN naming the likely cause |
+| Receiver refuses an authenticated message (clock, replay, size, content, own label, apply failure) | logged on the RECEIVER only; the sender saw success | sealed `ack` on the same connection; the sender logs a WARN with the peer's reason and a hint |
+| Engine gave up re-reading a clipboard that kept changing | DEBUG | INFO |
+| Echo suppression, immediate repeats, frames from scanners (bad magic, truncated) | DEBUG | unchanged: these are normal or hostile noise, not a copy the user expects to sync |
+| Already fine (checked): remote item applied/superseded (INFO), apply failure, rejected messages and fetch outcomes (WARN/INFO), send failures (WARN), connection-limit rejects (throttled) | | |
+
+**Acks (design).** New message type 5, sealed, on the same connection (WIRE.md 11b). Only refusals after authentication are acknowledged, so an ack is never
+a password oracle. The sender waits up to 3 s; a receiver that predates acks closes the connection and that is "unacknowledged", not an error, so the
+protocol version stays 3. A rejected copy is not counted as delivered (it is held like any undelivered copy; a persistent clock mismatch therefore warns
+again on each new peer appearance until the hold expires). Superseded is reported at INFO on the sender and counts as delivered.
+
+**Clock drift, as the user now experiences it.** Before discovery: a WARN naming the other machine and the skew. After discovery (an NTP step, a suspend):
+the first copy is rejected and the sender's WARN says "clock mismatch ... enable NTP on both". Below 60 s, newest-copy-wins is still biased towards the
+faster clock and the loser is logged at INFO on the receiver.
+
+**Still silent, deliberately or not yet:** copied passwords are synced (documented in the README, not "fixed": honouring the hints is a feature, not a
+bug). The old README claim that an over-limit copy is logged is now true.
+
+## 2026-10-08 — A copy that peers keep rejecting is attempted three times, then dropped with one warning (owner decision)
+
+**Question I raised.** With acks, a copy a peer REFUSES is not counted as delivered, so it was held like any undelivered copy and retried on each
+new peer appearance until the 30 s hold expired: a persistent refusal (a clock mismatch) therefore warned again each time.
+**Decision (owner).** Retry, but cap it: **three attempts per item** (`syncengine.MaxRejectedAttempts`, a named constant, not a literal), then drop the item and
+log ONCE at WARN with the peer's reason. Reasoning: an item a peer has already refused is unlikely to be accepted on the fourth try, and warning again on every
+new peer appearance is noise rather than resilience.
+**Behaviour.** Only REFUSALS count; an unreachable peer is not an attempt, and the copy waits for it as before (bounded by the hold TTL). The count is per item, carried
+while the item is held, and a newer copy starts at zero. Attempt 1 is the immediate send, 2 and 3 are retries when a peer appears. The drop warning says
+`a copy was dropped: peers keep rejecting it` with the bytes, the attempt count, the last reason and the action (the sender had already logged each individual
+rejection with its hint). `SendFunc` now returns a `SendResult` (delivered, rejected, one reason) instead of a bare count.
+**Evidence.** Unit tests (exactly three sends, one warning, no fourth attempt after a peer appears, unreachable peers not counted, per-item counts; the unreachable test was
+strengthened after a mutant that counted unreachable first attempts survived) and a daemon-level test with three rejecting peers and a fourth accepting one, whose
+first message must be the NEXT copy. Mutants (all compiled): cap raised, rejections not carried across holds, unreachable attempts counted in the retry path and in the first
+attempt (the last found the weak test above).
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated
@@ -1310,7 +1538,7 @@ own mutation check of it had been invalid (the mutant did not compile and the fi
 - ~~`pkg/config` is unused by `cmd/clipshare`~~ — fixed in M1.5-config.
 - ~~`pkg/sync` coverage varies between runs~~ — root-caused and fixed in M2.5.1.
 - `pkg/sync.StartWatcher` swallows all clipboard read errors silently, which
-  makes a broken xclip invisible to the user.
+  makes a broken xclip invisible to the user, **and makes an over-limit copy silent** (verified in M3.5; see above).
 - `sendBeacon` re-resolves the broadcast address every 3s and ignores errors;
   a broken `-bcast` value fails silently.
 - ~~Duplicate sends after a peer restarts~~ — fixed in M2.5.3.

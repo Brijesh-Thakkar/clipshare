@@ -8,6 +8,7 @@
 #                                             # d19e27f) and prove this harness fails on it, i.e. that
 #                                             # the test can actually fail. Set OLD_BIN=/path to use a
 #                                             # prebuilt pre-fix binary instead of building from git.
+#   sudo ONLY=3,4 ./scripts/netns-test.sh     # run only some scenarios (1 2 3 4 control)
 #   sudo ./scripts/netns-test.sh cleanup      # remove leftovers from a killed run
 #
 # REQUIRES ROOT (network namespaces need CAP_SYS_ADMIN/CAP_NET_ADMIN). It never
@@ -39,6 +40,7 @@ SUBNET_BCAST="10.77.0.255"
 TCP_PORT=9090
 UDP_PORT=9999
 BIN="${BIN:-./bin/clipshare}"
+XPROBE="${XPROBE:-./bin/xprobe}"
 PASSWORD="netns-test-throwaway-secret"
 DISCOVERY_TRIES="${DISCOVERY_TRIES:-25}"   # ~1 s each; discovery needs up to ~2 beacon intervals (3 s each)
 
@@ -49,6 +51,30 @@ FAILURES=0
 log()  { printf '%s\n' "$*"; }
 pass() { printf '  PASS  %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; FAILURES=$((FAILURES + 1)); }
+
+# Every scenario's daemon logs are saved under its own label, and only the logs of scenarios that FAILED are
+# printed at the end, each under its own heading. (An earlier version printed whatever A.log/B.log held last, which
+# was always the negative control's output: a pre-fix daemon looping to itself is what that scenario is MEANT
+# to produce, and it was mistaken for the failure.)
+SCEN_FAILED=()
+keep_logs() { # <label>: copy the current A.log/B.log (and diag, if any) under this scenario's name
+  local safe; safe="$(printf '%s' "$1" | tr -c 'A-Za-z0-9' '_')"
+  mkdir -p "$TMP/logs"
+  cp "$TMP/A.log" "$TMP/logs/${safe}.A.log" 2>/dev/null || true
+  cp "$TMP/B.log" "$TMP/logs/${safe}.B.log" 2>/dev/null || true
+  [ -f "$TMP/diag.txt" ] && mv "$TMP/diag.txt" "$TMP/logs/${safe}.diag.txt"
+  : > "$TMP/A.log"; : > "$TMP/B.log"
+  printf '%s' "$safe"
+}
+
+# run_scenario <label> <function> [args...]: run it, save its logs, remember if it failed.
+run_scenario() {
+  local label="$1" fn="$2" before="$FAILURES" safe; shift 2
+  case ",${ONLY:-}," in ",,") ;; *",${label%%[: ]*},"*) ;; *) return 0 ;; esac
+  "$fn" "$@"
+  safe="$(keep_logs "$label")"
+  if [ "$FAILURES" -gt "$before" ]; then SCEN_FAILED+=("$label|$safe"); fi
+}
 
 need_root() {
   if [ "$(id -u)" -ne 0 ]; then
@@ -240,7 +266,22 @@ scenario_new() {
     sumB="$(get_clip B | sha256sum | cut -d' ' -f1)"
     [ "$sumB" = "$sumA" ] && break
   done
-  if [ "$sumA" = "$sumB" ]; then pass "1 MiB item arrived intact (sha256 match)"; else fail "1 MiB item did not arrive intact"; fi
+  if [ "$sumA" = "$sumB" ]; then
+    pass "1 MiB item arrived intact (sha256 match)"
+  else
+    # Say WHICH failure it was: they point at different bugs.
+    local want_len got_len got_head
+    want_len="$(printf '%s' "$big" | wc -c)"; got_len="$(get_clip B | wc -c)"
+    got_head="$(get_clip B | head -c 9)"
+    case "$got_head" in
+      tok-*)  fail "1 MiB item NEVER ARRIVED: B still holds a short test token (${got_len} bytes); the item was lost, superseded or skipped (see B.log: 'skipped an announced clipboard item')" ;;
+      "")     fail "1 MiB item NEVER ARRIVED: B's clipboard is empty" ;;
+      *)
+        if [ "$got_len" -lt "$want_len" ]; then fail "1 MiB item arrived TRUNCATED: B holds ${got_len} of ${want_len} bytes"
+        elif [ "$got_len" -eq "$want_len" ]; then fail "1 MiB item arrived with the right length (${want_len} bytes) but a HASH MISMATCH: corrupted content"
+        else fail "1 MiB item arrived LONGER than sent: B holds ${got_len} bytes, expected ${want_len}"; fi ;;
+    esac
+  fi
 
   stop_daemons
 }
@@ -303,19 +344,94 @@ scenario_negative_control() {
 PNG1_B64='iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAT0lEQVR4nGLRiGLgZxAgHrEw8AswMHxgYFAgkoRoUGBguMDAIABGBNhwG4gl4TZAjJkAY8BNRRdH8wNhNt39QBjhiQfs4qPxQAwJCAAA//8vO1sVB+QK5AAAAABJRU5ErkJggg=='
 PNG2_B64='iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAT0lEQVR4nGIJ2MLAzyBAPGJh4BdgYPjAwKBAJAnRoMDAcIGBQQCMCLDhNhBLwm2AGDMBxoCbii6O5gfCbLr7gTDCEw/YxUfjgRgSEAAA//+8jluXwS+5HgAAAABJRU5ErkJggg=='
 
-# start_xvfb <ns> <name>: private X server inside the namespace; sets DISP_<name>.
+# Why displays are numbered explicitly, and checked.
+#
+# Network namespaces isolate the NETWORK stack, not the filesystem. An X server listens on an abstract socket (which
+# IS per-namespace) AND on /tmp/.X11-unix/X<n> (a file, shared by every namespace). Different clients pick different
+# ones: libxcb (so xclip) prefers the abstract socket, but the daemon's pure-Go event connection (jezek/xgb) dials only
+# the file. With Xvfb's -displayfd, both namespaces' servers chose ":0": xclip talked to its own namespace's server while
+# the daemons' event connections both reached whichever Xvfb had bound the file last. That gave two nodes that looked
+# isolated and were not, and "text never crossed A -> B" had no possible answer.
+# So: every node gets a DISTINCT display number (picked free, high, never ":0" so the owner's real session cannot be
+# involved), and check_x_isolation refuses to run a scenario unless the two nodes provably use different X servers, by
+# the path the daemon uses as well as the one xclip uses. (A private mount namespace for /tmp/.X11-unix would also
+# isolate them structurally, but needs the daemons started under unshare; distinct numbers plus a verified check
+# achieve the same with the unmodified daemon, and the check turns any future mistake into a loud failure.)
+CHOSEN_DISPLAYS=()
+
+pick_display() { # -> a free display number, distinct from earlier picks, on stdout
+  local n
+  for n in $(seq 70 199); do
+    [ -e "/tmp/.X11-unix/X$n" ] || [ -e "/tmp/.X$n-lock" ] && continue
+    case " ${CHOSEN_DISPLAYS[*]:-} " in *" $n "*) continue ;; esac
+    CHOSEN_DISPLAYS+=("$n"); echo "$n"; return 0
+  done
+  return 1
+}
+
+# start_xvfb <ns> <name>: private X server inside the namespace on its own display; sets DISP_<name>, XVFB_PID_<name>.
 start_xvfb() {
-  local ns="$1" name="$2" f i
-  f="$TMP/display-$name"
-  : > "$f"
-  ip netns exec "$ns" sh -c 'exec Xvfb -displayfd 3 -nolisten tcp -screen 0 64x64x8 3>"$1"' sh "$f" >/dev/null 2>&1 &
+  local ns="$1" name="$2" n i
+  n="$(pick_display)" || { echo "no free display number" >&2; return 1; }
+  ip netns exec "$ns" Xvfb ":$n" -nolisten tcp -screen 0 64x64x8 >/dev/null 2>&1 &
+  printf -v "XVFB_PID_$name" '%s' "$!"
   PIDS+=("$!")
   for i in $(seq 1 50); do
-    [ -s "$f" ] && break
+    [ -S "/tmp/.X11-unix/X$n" ] && break
     sleep 0.2
   done
-  [ -s "$f" ] || { echo "Xvfb did not start in $ns" >&2; return 1; }
-  printf -v "DISP_$name" ':%s' "$(head -1 "$f")"
+  [ -S "/tmp/.X11-unix/X$n" ] || { echo "Xvfb did not start on :$n in $ns" >&2; return 1; }
+  printf -v "DISP_$name" ':%s' "$n"
+}
+
+# xprobe_owner <ns> <display>: "none", "owned", or "?" (the probe could not run). Runs bin/xprobe inside the node's
+# namespace, over the connection route the DAEMON uses (the socket file), not xclip's.
+xprobe_owner() {
+  local out
+  [ -x "$XPROBE" ] || { echo "?"; return; }
+  out="$(ip netns exec "$1" "$XPROBE" "$2" 2>/dev/null)" || { echo "?"; return; }
+  case "$out" in owner=none) echo none ;; owner=0x*) echo owned ;; *) echo "?" ;; esac
+}
+
+# check_x_isolation: the two nodes must use different X servers, by BOTH connection routes, or nothing below means
+# anything. Three outcomes, which are different conditions and are reported differently:
+#   return 0  the servers are separate (verified)
+#   return 1  the servers are genuinely SHARED, or xclip's route proves it: abort
+#   return 2  the daemon-route check COULD NOT RUN (no xprobe, or it failed): the xclip-route sentinel check passed and the
+#             displays differ, so the servers are separate on the evidence available; this is reported as a warning and the
+#             scenario goes on.
+# (Version 1 of this check used `ss`. Unix sockets are per network namespace, so `ss` run from the host namespace saw
+# nothing and the check reported "could not determine" as if it had found a shared server. It was only ever tested outside
+# the namespaces it guards. Never again: this version was exercised against a deliberately mis-wired file socket.)
+check_x_isolation() {
+  local ra rb pa pb undetermined=0
+  if [ "${DISP_A:-}" = "${DISP_B:-}" ]; then
+    echo "  harness precondition FAILED (servers SHARED): both nodes use display ${DISP_A:-?}" >&2; return 1
+  fi
+
+  # Route 1, the one the daemon uses (the socket FILE, via xgb). Only node A owns the clipboard at this point: A's
+  # server must report an owner and B's must not. If B's file socket led to A's server, B would report A's owner.
+  printf 'sentinel-A' | ip netns exec "$NS_A" env "DISPLAY=$DISP_A" timeout 5 xclip -selection clipboard -i >/dev/null 2>&1
+  pa="$(xprobe_owner "$NS_A" "$DISP_A")"; pb="$(xprobe_owner "$NS_B" "$DISP_B")"
+  if [ "$pa" = "?" ] || [ "$pb" = "?" ]; then
+    undetermined=1
+    echo "  harness precondition COULD NOT BE FULLY CHECKED (not a finding about the servers): the probe of the daemon's connection route did not run (A:$pa B:$pb; is $XPROBE built?)" >&2
+  elif [ "$pa" != owned ] || [ "$pb" != none ]; then
+    echo "  harness precondition FAILED (servers SHARED over the daemon's route): after writing only on A, A's file socket reports '$pa' and B's reports '$pb' (expected owned/none): B's X socket file leads to A's server" >&2
+    return 1
+  fi
+
+  # Route 2, xclip's own (abstract socket): a sentinel on each node is read back there and ONLY there.
+  printf 'sentinel-B' | ip netns exec "$NS_B" env "DISPLAY=$DISP_B" timeout 5 xclip -selection clipboard -i >/dev/null 2>&1
+  ra="$(ip netns exec "$NS_A" env "DISPLAY=$DISP_A" timeout 5 xclip -selection clipboard -o 2>/dev/null)"
+  rb="$(ip netns exec "$NS_B" env "DISPLAY=$DISP_B" timeout 5 xclip -selection clipboard -o 2>/dev/null)"
+  if [ "$ra" != "sentinel-A" ] || [ "$rb" != "sentinel-B" ]; then
+    echo "  harness precondition FAILED (servers SHARED over xclip's route, or xclip is broken): sentinels read back as A='${ra}' B='${rb}' (each node must see only its own)" >&2
+    return 1
+  fi
+
+  [ "$undetermined" -eq 0 ] || return 2
+  return 0
 }
 
 # start_daemon_x11 <ns> <name> <bcast-dest> <display> <extra flags...>
@@ -356,6 +472,30 @@ xtransfer() {
   return 1
 }
 
+# diagnose_images: facts about the X servers and daemons that explain "text never crossed" (no clipboard content).
+diagnose_images() {
+  {
+    echo "id: $(id -un) uid=$(id -u); sudo-user=${SUDO_USER:-none}"
+    echo "tools: $(command -v Xvfb || echo 'Xvfb MISSING') $(command -v xclip || echo 'xclip MISSING')"
+    echo "DISP_A=${DISP_A:-unset} DISP_B=${DISP_B:-unset}"
+    echo "daemon-route probe (does the node's X socket file report a clipboard owner?): A=$(xprobe_owner "$NS_A" "$DISP_A") B=$(xprobe_owner "$NS_B" "$DISP_B") (xprobe: $XPROBE)"
+    echo "X sockets: $(ls /tmp/.X11-unix 2>&1 | tr '\n' ' ')"
+    local ns d name
+    for pair in "$NS_A:${DISP_A:-}:A" "$NS_B:${DISP_B:-}:B"; do
+      ns="${pair%%:*}"; d="${pair#*:}"; name="${d##*:}"; d="${d%:*}"
+      echo "-- node $name ($ns) display '$d'"
+      echo "   processes in the namespace: $(ip netns pids "$ns" 2>/dev/null | while read -r p; do printf '%s(%s) ' "$p" "$(cut -d' ' -f1 </proc/$p/comm 2>/dev/null)"; done)"
+      echo "   TARGETS query: $(ip netns exec "$ns" env "DISPLAY=$d" timeout 5 xclip -selection clipboard -t TARGETS -o 2>&1 | head -3 | tr '\n' '|')"
+      # (xclip -i forks and keeps its stdout open: its output must not feed a command substitution.)
+      printf probe | ip netns exec "$ns" env "DISPLAY=$d" timeout 5 xclip -selection clipboard -i >/dev/null 2>&1
+      echo "   write+read round trip: wrote 'probe', read back '$(ip netns exec "$ns" env "DISPLAY=$d" timeout 5 xclip -selection clipboard -o 2>&1 | head -c 40)'"
+    done
+    echo "-- first lines of each daemon log"
+    head -8 "$TMP/A.log" 2>/dev/null | sed 's/^/   A: /'
+    head -8 "$TMP/B.log" 2>/dev/null | sed 's/^/   B: /'
+  } > "$TMP/diag.txt" 2>&1
+}
+
 scenario_images() {
   local title="$1" threshold="$2" expect_fetch="$3"
   log
@@ -367,14 +507,20 @@ scenario_images() {
   fi
 
   : > "$TMP/A.log"; : > "$TMP/B.log"
-  start_xvfb "$NS_A" A || { fail "no X server in A"; return; }
-  start_xvfb "$NS_B" B || { fail "no X server in B"; return; }
+  start_xvfb "$NS_A" A || { fail "no X server in A"; stop_daemons; return; }
+  start_xvfb "$NS_B" B || { fail "no X server in B"; stop_daemons; return; }
+  check_x_isolation; local iso=$?
+  if [ "$iso" -eq 1 ]; then
+    fail "harness precondition: the two nodes share an X server, so this scenario's result would mean nothing. NO DAEMONS WERE STARTED for it: there are no daemon logs because the scenario aborted first, not because the daemons failed to log."
+    diagnose_images; stop_daemons; return
+  fi
+  [ "$iso" -eq 2 ] && log "  WARN  X isolation was verified over xclip's route only (see above); continuing"
   start_daemon_x11 "$NS_A" A "255.255.255.255:${UDP_PORT}" "$DISP_A" -pull-threshold "$threshold" -pull-settle 500ms
   start_daemon_x11 "$NS_B" B "255.255.255.255:${UDP_PORT}" "$DISP_B" -pull-threshold "$threshold" -pull-settle 500ms
   wait_listening A; wait_listening B
 
-  if xtransfer "$NS_A" "$DISP_A" "$NS_B" "$DISP_B"; then pass "text A -> B (discovery worked)"; else fail "text never crossed A -> B"; stop_daemons; return; fi
-  if xtransfer "$NS_B" "$DISP_B" "$NS_A" "$DISP_A"; then pass "text B -> A"; else fail "text never crossed B -> A"; stop_daemons; return; fi
+  if xtransfer "$NS_A" "$DISP_A" "$NS_B" "$DISP_B"; then pass "text A -> B (discovery worked)"; else fail "text never crossed A -> B"; diagnose_images; stop_daemons; return; fi
+  if xtransfer "$NS_B" "$DISP_B" "$NS_A" "$DISP_A"; then pass "text B -> A"; else fail "text never crossed B -> A"; diagnose_images; stop_daemons; return; fi
 
   local png1 png2 sum1 sum2
   png1="$TMP/png1.png"; png2="$TMP/png2.png"
@@ -405,6 +551,31 @@ scenario_images() {
   stop_daemons
 }
 
+print_failure_report() {
+  log "${FAILURES} CHECK(S) FAILED, in: $(printf '%s; ' "${SCEN_FAILED[@]%%|*}")"
+  log "Daemon logs of the FAILED scenarios only, each under its own heading (no clipboard content is ever logged)."
+  log "(The negative control's logs are never printed as a failure unless the control itself failed: a pre-fix"
+  log " daemon sending to ':9090', i.e. to itself, with the other node silent, is what that scenario EXPECTS.)"
+  local entry label safe f
+  for entry in "${SCEN_FAILED[@]}"; do
+    label="${entry%%|*}"; safe="${entry##*|}"
+    log
+    log "################ scenario: ${label} (FAILED) ################"
+    [ "$label" = control ] && log "(negative control: normally this scenario's daemon output is the EXPECTED failure; it is shown because a check of the control itself failed)"
+    for f in diag A B; do
+      case "$f" in
+        diag) [ -f "$TMP/logs/${safe}.diag.txt" ] && { log "--- diagnostics"; cat "$TMP/logs/${safe}.diag.txt"; } ;;
+        *)
+          log "--- ${f}.log (last 25 lines)"
+          if [ -s "$TMP/logs/${safe}.${f}.log" ]; then tail -25 "$TMP/logs/${safe}.${f}.log"
+          else log "(empty: no daemon was started in this scenario, or it wrote nothing; see the FAIL line above for which)"; fi ;;
+      esac
+    done
+  done
+  log
+  log "To re-run only some scenarios: sudo ONLY=3,4 ./scripts/netns-test.sh"
+}
+
 # --------------------------------------------------------------------- main --
 
 main() {
@@ -431,7 +602,16 @@ main() {
       CGO_ENABLED=0 go build -o "$BIN" ./cmd/clipshare
     fi
   fi
-  "$BIN" -h 2>&1 | grep -q -- '-password-file' || { echo "$BIN is not a current build" >&2; exit 2; }
+  # The X-isolation probe (a tiny xgb client; see internal/xtest/cmd/xprobe). Built like the daemon; if it cannot be
+  # built, the isolation check reports "could not be fully checked" instead of failing.
+  if [ ! -x "$XPROBE" ]; then
+    if [ -n "${SUDO_USER:-}" ]; then
+      sudo -u "$SUDO_USER" env "PATH=$PATH" CGO_ENABLED=0 go build -o "$XPROBE" ./internal/xtest/cmd/xprobe 2>/dev/null || true
+    else
+      CGO_ENABLED=0 go build -o "$XPROBE" ./internal/xtest/cmd/xprobe 2>/dev/null || true
+    fi
+  fi
+  "$BIN" -h 2>&1 | grep -q -- '-pull-threshold' || { echo "$BIN is not a current build (no -pull-threshold flag): rebuild with CGO_ENABLED=0 go build -o bin/clipshare ./cmd/clipshare" >&2; exit 2; }
 
   make_fake_xclip
   log "namespaces: $NS_A ($IP_A)  $NS_B ($IP_B)  switch $NS_SW"
@@ -439,13 +619,13 @@ main() {
   log "topology ok: $IP_A and $IP_B reach each other across the bridge"
 
   # 1. Realistic default: limited broadcast.
-  scenario_new "scenario 1: default limited broadcast" "255.255.255.255:${UDP_PORT}"
+  run_scenario "1" scenario_new "scenario 1: default limited broadcast" "255.255.255.255:${UDP_PORT}"
   # 2. The documented fallback: subnet-directed broadcast.
-  scenario_new "scenario 2: subnet-directed broadcast" "${SUBNET_BCAST}:${UDP_PORT}"
+  run_scenario "2" scenario_new "scenario 2: subnet-directed broadcast" "${SUBNET_BCAST}:${UDP_PORT}"
   # 3 and 4. Images and large text between two X servers: announced and fetched, then inline.
-  scenario_images "scenario 3: images and large text, debounced pull (threshold 50 bytes)" 50 yes
-  scenario_images "scenario 4: images and large text, inline (debounced pull disabled)" 0 no
-  [ "$with_control" -eq 1 ] && scenario_negative_control
+  run_scenario "3" scenario_images "scenario 3: images and large text, debounced pull (threshold 50 bytes)" 50 yes
+  run_scenario "4" scenario_images "scenario 4: images and large text, inline (debounced pull disabled)" 0 no
+  [ "$with_control" -eq 1 ] && run_scenario "control" scenario_negative_control
 
   log
   if [ "$FAILURES" -eq 0 ]; then
@@ -454,8 +634,7 @@ main() {
     log "before any release tag."
     exit 0
   fi
-  log "${FAILURES} CHECK(S) FAILED. Daemon logs (no clipboard content is ever logged):"
-  for n in A B; do log "--- $n.log (last 15 lines)"; tail -15 "$TMP/$n.log" || true; done
+  print_failure_report
   exit 1
 }
 

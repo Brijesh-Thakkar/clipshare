@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +54,40 @@ func (a stamp) after(b stamp) bool {
 	return a.seq > b.seq
 }
 
+// SkipReason classifies a local copy that was NOT synced.
+type SkipReason int
+
+const (
+	// SkipTooLarge: the copied item is larger than the size limit.
+	SkipTooLarge SkipReason = iota + 1
+	// SkipUnsupportedFormat: the clipboard holds data, but none in a format this build can carry.
+	SkipUnsupportedFormat
+	// SkipInvalidContent: the content does not match its declared format (for example an absurd image).
+	SkipInvalidContent
+	// SkipReadFailed: the clipboard could not be read (the backend is unavailable, or the owner stalled).
+	SkipReadFailed
+)
+
+func (r SkipReason) String() string {
+	switch r {
+	case SkipTooLarge:
+		return "too-large"
+	case SkipUnsupportedFormat:
+		return "unsupported-format"
+	case SkipInvalidContent:
+		return "invalid-content"
+	case SkipReadFailed:
+		return "read-failed"
+	}
+	return "unknown"
+}
+
+// Skip describes a copy that was not synced and why. Detail holds sizes, format names or an error text, never content.
+type Skip struct {
+	Reason SkipReason
+	Detail string
+}
+
 // Result says what ApplyRemote did.
 type Result int
 
@@ -89,6 +124,20 @@ type Engine struct {
 	// self labels this node's local copies (see stamp); zero unless SetIdentity is called.
 	self [8]byte
 	seq  uint64
+
+	// onSkip, if set, is told about every local copy that is not synced (see Skip). This daemon has no UI, so the caller
+	// logs it: silently discarding a copy is a bug whether or not the code works as designed.
+	onSkip func(Skip)
+
+	// lastSkip is the last reported skip while polling, so the same unsyncable item is reported once rather than on every
+	// tick; it is cleared by any read that succeeds or finds the clipboard empty. Events do not use it: each event is a
+	// user action and is reported.
+	lastSkip string
+
+	// applyGen counts remote items applied (or attempted) by ApplyRemote. A watcher notes it BEFORE it reads
+	// the clipboard and discards the read if it changed: that read may have been taken before the remote item was
+	// written, and would otherwise be mistaken for a newer local copy and sent back over the item just received.
+	applyGen uint64
 
 	// cur is the stamp of the newest copy this node knows about, local or applied from a peer.
 	// A remote item older than cur is ignored (simultaneous copies resolve deterministically).
@@ -156,6 +205,48 @@ func (e *Engine) SetIdentity(id [8]byte) { e.self = id }
 // SetEvents enables or disables use of the backend's change notifications. When disabled (or the
 // backend has none, or they fail) the engine polls. Call before StartWatcher.
 func (e *Engine) SetEvents(enabled bool) { e.useEvents = enabled }
+
+// SetOnSkip registers the callback for copies that are not synced. Call before StartWatcher.
+func (e *Engine) SetOnSkip(f func(Skip)) { e.onSkip = f }
+
+// noteReadError classifies a failed read and reports it if it is a copy the user would expect to be synced. polling
+// says whether to remember the report so that the next identical tick stays quiet.
+func (e *Engine) noteReadError(ctx context.Context, err error, polling bool) {
+	var (
+		skip Skip
+		nsf  *clipboard.NoSupportedFormatError
+	)
+
+	switch {
+	case ctx.Err() != nil:
+		return // shutdown, not a fault
+	case errors.Is(err, clipboard.ErrEmpty), errors.Is(err, clipboard.ErrUnsupported):
+		e.lastSkip = "" // nothing there (or nothing we asked for): normal
+		return
+	case errors.Is(err, clipboard.ErrTooLarge):
+		skip = Skip{SkipTooLarge, err.Error()}
+	case errors.As(err, &nsf):
+		skip = Skip{SkipUnsupportedFormat, strings.Join(nsf.Offered, ", ")}
+	case errors.Is(err, clipboard.ErrInvalid):
+		skip = Skip{SkipInvalidContent, err.Error()}
+	default:
+		skip = Skip{SkipReadFailed, err.Error()}
+	}
+
+	if e.onSkip == nil {
+		return
+	}
+
+	if polling {
+		key := skip.Reason.String() + "|" + skip.Detail
+		if key == e.lastSkip {
+			return
+		}
+		e.lastSkip = key
+	}
+
+	e.onSkip(skip)
+}
 
 // SetPreference sets which formats are synchronised and in what order of preference. It must be
 // called before StartWatcher. Formats this build cannot carry are ignored.
@@ -271,21 +362,47 @@ func (e *Engine) watchEvents(
 // handleEvent reads the current clipboard after a change event and reports it, unless it is the
 // echo of a remote item or an immediate repeat.
 func (e *Engine) handleEvent(ctx context.Context, onLocalChange func(item clipboard.Item, meta Meta)) {
-	item, err := e.readCurrent(ctx)
-	if err != nil {
-		return // empty, unsupported, or a transient error: wait for the next event
+	var (
+		item clipboard.Item
+		hash [32]byte
+		now  time.Time
+	)
+
+	// A read that raced with a remote apply is stale: read again (a few times) rather than report it.
+	for attempt := 0; ; attempt++ {
+		if attempt == 3 {
+			slog.Info("a clipboard change was skipped: the clipboard kept changing while it was being read; the next change will be picked up")
+			return
+		}
+
+		gen := e.generation()
+
+		var err error
+		if item, err = e.readCurrent(ctx); err != nil {
+			e.noteReadError(ctx, err, false)
+			return // wait for the next event
+		}
+
+		hash = hashItem(item)
+		now = e.now()
+
+		e.mu.Lock()
+		if e.applyGen == gen {
+			break // e.mu stays held for the decision below
+		}
+		e.mu.Unlock()
 	}
 
-	hash := hashItem(item)
-	now := e.now()
-
-	e.mu.Lock()
 	suppress := (e.remoteAt != (time.Time{}) && e.remoteHash == hash && now.Sub(e.remoteAt) < echoWindow) ||
 		(e.reportAt != (time.Time{}) && e.reportHash == hash && now.Sub(e.reportAt) < repeatWindow)
+	var meta Meta
 	if !suppress {
 		e.reportHash, e.reportAt = hash, now
 		// Keep polling's state consistent too, in case we fall back to it.
 		e.lastHash, e.hasLastHash = hash, true
+		// Stamped in the SAME critical section as the decision: a remote item applied between "this is a new
+		// local copy" and the stamp would otherwise be stamped OLDER than a copy that was read before it.
+		meta = e.stampLocalCopyLocked()
 	}
 	e.mu.Unlock()
 
@@ -294,7 +411,7 @@ func (e *Engine) handleEvent(ctx context.Context, onLocalChange func(item clipbo
 		return
 	}
 
-	onLocalChange(item, e.noteLocalCopy())
+	onLocalChange(item, meta)
 }
 
 // poll checks the clipboard every interval. It is the fallback for backends without change events.
@@ -308,6 +425,8 @@ func (e *Engine) poll(ctx context.Context, onLocalChange func(item clipboard.Ite
 			return nil
 
 		case <-ticks:
+			gen := e.generation()
+
 			item, err := e.readCurrent(ctx)
 			if err != nil {
 				// A temporary clipboard error should not terminate the
@@ -316,17 +435,22 @@ func (e *Engine) poll(ctx context.Context, onLocalChange func(item clipboard.Ite
 					return nil
 				}
 
+				e.noteReadError(ctx, err, true)
+
 				continue
 			}
 
+			e.lastSkip = "" // a successful read ends any earlier skip
+
 			hash := hashItem(item)
 
-			if !e.shouldProcess(hash) {
+			meta, ok := e.claimLocalCopy(hash, gen)
+			if !ok {
 				continue
 			}
 
 			// Do not hold e.mu while invoking user/network code.
-			onLocalChange(item, e.noteLocalCopy())
+			onLocalChange(item, meta)
 		}
 	}
 }
@@ -338,6 +462,11 @@ func (e *Engine) noteLocalCopy() Meta {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	return e.stampLocalCopyLocked()
+}
+
+// stampLocalCopyLocked is noteLocalCopy for a caller that already holds e.mu.
+func (e *Engine) stampLocalCopyLocked() Meta {
 	e.seq++
 	m := Meta{CopiedAt: e.now(), Seq: e.seq}
 
@@ -347,23 +476,44 @@ func (e *Engine) noteLocalCopy() Meta {
 	return m
 }
 
-// shouldProcess atomically checks whether a clipboard hash is new.
+// generation returns the current apply generation (see applyGen).
+func (e *Engine) generation() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return e.applyGen
+}
+
+// shouldProcess atomically checks whether a clipboard hash is new, for a read that began at apply generation
+// gen. A read that overlapped a remote apply is stale and is never new.
 //
 // The hash is recorded before the caller invokes its callback. This is
 // important because the callback may transmit the item while another
 // goroutine concurrently receives a remote clipboard item.
-func (e *Engine) shouldProcess(hash [32]byte) bool {
+func (e *Engine) shouldProcess(hash [32]byte, gen uint64) bool {
+	_, ok := e.claimLocalCopy(hash, gen)
+	return ok
+}
+
+// claimLocalCopy is shouldProcess that also stamps the copy, in the same critical section. Deciding that a read is
+// a new local copy and stamping it must be one step: if a remote item were applied between the two, the stale copy
+// would be stamped newer than the item that has since replaced it on the clipboard.
+func (e *Engine) claimLocalCopy(hash [32]byte, gen uint64) (Meta, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.applyGen != gen {
+		return Meta{}, false
+	}
+
 	if e.hasLastHash && e.lastHash == hash {
-		return false
+		return Meta{}, false
 	}
 
 	e.lastHash = hash
 	e.hasLastHash = true
 
-	return true
+	return e.stampLocalCopyLocked(), true
 }
 
 // OnRemoteItem applies an item as if it had just been copied: it is always newer than anything known.
@@ -432,6 +582,8 @@ func (e *Engine) ApplyRemote(
 	if e.hasCur && !incoming.after(e.cur) {
 		return Superseded, nil
 	}
+
+	e.applyGen++
 
 	previousHash := e.lastHash
 	previousHasLastHash := e.hasLastHash

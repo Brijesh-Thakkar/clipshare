@@ -17,10 +17,23 @@ import (
 // in memory for something nobody asked it to remember.
 const DefaultHoldTTL = 30 * time.Second
 
-// SendFunc delivers item to peers and returns how many deliveries succeeded.
+// MaxRejectedAttempts is how many times one copy is attempted when peers REFUSE it (a clock mismatch, a size limit...) before it
+// is dropped with a single warning. A peer that has refused an item is unlikely to accept it on the fourth try, and warning again
+// on every new peer appearance is noise rather than resilience. Unreachable peers are a different case and do not count: the
+// copy waits for them, bounded by the hold TTL.
+const MaxRejectedAttempts = 3
+
+// SendResult is what one send attempt achieved.
+type SendResult struct {
+	Delivered int    // peers that accepted (or could not say, e.g. an older peer that does not acknowledge)
+	Rejected  int    // peers that received the copy and refused it
+	Reason    string // one refusal's reason, for the warning when the copy is finally dropped
+}
+
+// SendFunc delivers item to peers and reports what happened.
 // It is responsible for encrypting at send time (so the message timestamp is
 // fresh) and must respect ctx.
-type SendFunc func(ctx context.Context, peers []string, item clipboard.Item, meta Meta) (delivered int)
+type SendFunc func(ctx context.Context, peers []string, item clipboard.Item, meta Meta) SendResult
 
 // Dispatcher decides when a local clipboard item is sent.
 //
@@ -43,6 +56,10 @@ type Dispatcher struct {
 	mu   sync.Mutex
 	held *heldItem
 
+	// lastHoldNotice is when the user was last told a copy is being held, so that a run of copies in one episode
+	// (no peer found yet) produces one line rather than one per copy.
+	lastHoldNotice time.Time
+
 	wake chan struct{}
 }
 
@@ -50,6 +67,8 @@ type heldItem struct {
 	item clipboard.Item
 	meta Meta      // when it was COPIED: a held item is sent later, but keeps its copy time
 	at   time.Time // when it started being held (for the TTL)
+
+	rejections int // how many send attempts peers refused (see MaxRejectedAttempts)
 }
 
 // NewDispatcher returns a Dispatcher. peers lists the currently known peer
@@ -74,15 +93,28 @@ func (d *Dispatcher) OnLocalChange(ctx context.Context, item clipboard.Item, met
 	// A new copy supersedes whatever was being held.
 	d.held = nil
 
-	d.attempt(ctx, item, meta, d.now())
+	d.attempt(ctx, item, meta, d.now(), 0)
 }
 
 // attempt sends item or holds it. d.mu must be held.
-func (d *Dispatcher) attempt(ctx context.Context, item clipboard.Item, meta Meta, heldAt time.Time) {
+func (d *Dispatcher) attempt(ctx context.Context, item clipboard.Item, meta Meta, heldAt time.Time, rejections int) {
 	peers := d.peers()
 
-	if len(peers) > 0 && d.send(ctx, peers, item, meta) > 0 {
-		return
+	if len(peers) > 0 {
+		res := d.send(ctx, peers, item, meta)
+		if res.Delivered > 0 {
+			return
+		}
+
+		if res.Rejected > 0 {
+			rejections++
+			if rejections >= MaxRejectedAttempts {
+				slog.Warn("a copy was dropped: peers keep rejecting it",
+					"bytes", len(item.Data), "attempts", rejections, "reason", res.Reason,
+					"action", "fix the cause named in the reason; the next copy starts afresh")
+				return
+			}
+		}
 	}
 
 	// Nobody to send to, or nobody reachable. Keep a private copy (the caller
@@ -91,9 +123,19 @@ func (d *Dispatcher) attempt(ctx context.Context, item clipboard.Item, meta Meta
 		item: clipboard.Item{Data: append([]byte(nil), item.Data...), Format: item.Format},
 		meta: meta,
 		at:   heldAt,
+
+		rejections: rejections,
 	}
 	slog.Debug("holding clipboard item until a peer is reachable",
 		"bytes", len(item.Data), "peers_known", len(peers), "ttl", d.ttl)
+
+	// The user's only feedback channel is the log: say once per episode that the copy has not reached anyone yet.
+	if now := d.now(); d.lastHoldNotice.IsZero() || now.Sub(d.lastHoldNotice) >= d.ttl {
+		d.lastHoldNotice = now
+		slog.Info("no peer is reachable yet; holding the copy and sending it when one appears",
+			"peers_known", len(peers), "hold_for", d.ttl.String(),
+			"hint", "start ClipShare with the same password on another machine on this network")
+	}
 }
 
 // PeerAppeared tells the dispatcher that a new peer address is known. It never
@@ -130,8 +172,10 @@ func (d *Dispatcher) Flush(ctx context.Context) bool {
 
 	if age := d.now().Sub(h.at); age > d.ttl {
 		d.held = nil
-		slog.Debug("dropped undelivered clipboard item: no peer appeared in time",
-			"bytes", len(h.item.Data), "age", age.Round(time.Second), "ttl", d.ttl)
+		// The copy never reached anyone: this was a DEBUG line, invisible at the default level.
+		slog.Warn("a copy was not delivered: no peer appeared in time",
+			"bytes", len(h.item.Data), "waited", age.Round(time.Second).String(), "limit", d.ttl.String(),
+			"check", "are the other machines running, on this network, with the same password and clocks within 60 s?")
 		return false
 	}
 
@@ -140,8 +184,18 @@ func (d *Dispatcher) Flush(ctx context.Context) bool {
 		return false
 	}
 
-	if d.send(ctx, peers, h.item, h.meta) == 0 {
-		return false // keep holding; the next new peer retries
+	res := d.send(ctx, peers, h.item, h.meta)
+	if res.Delivered == 0 {
+		if res.Rejected > 0 {
+			h.rejections++
+			if h.rejections >= MaxRejectedAttempts {
+				d.held = nil
+				slog.Warn("a copy was dropped: peers keep rejecting it",
+					"bytes", len(h.item.Data), "attempts", h.rejections, "reason", res.Reason,
+					"action", "fix the cause named in the reason; the next copy starts afresh")
+			}
+		}
+		return false // keep holding (unless dropped above); the next new peer retries
 	}
 
 	d.held = nil

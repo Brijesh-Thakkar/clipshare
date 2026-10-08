@@ -390,7 +390,7 @@ func TestOnRemoteItemRollsBackHashOnWriteError(t *testing.T) {
 	// Verify that the failed remote item is still considered new.
 	remoteHash := sha256Hash(remoteItem.Data)
 
-	if !engine.shouldProcess(remoteHash) {
+	if !engine.shouldProcess(remoteHash, engine.generation()) {
 		t.Fatal(
 			"failed remote write poisoned deduplication state; " +
 				"remote item was incorrectly treated as duplicate",

@@ -1,36 +1,19 @@
 package x11
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"image"
-	"image/png"
-	"math/rand"
 	"testing"
 	"time"
 
+	"github.com/Brijesh-Thakkar/clipshare/internal/xtest"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 )
 
 // noisePNG returns a PNG of roughly targetBytes made of incompressible noise, the worst case
 // for a screenshot-like payload (a real screenshot compresses better, so it would be smaller).
-func noisePNG(b testing.TB, targetBytes int) []byte {
-	b.Helper()
-	side := 1
-	for side*side < targetBytes {
-		side++
-	}
-	img := image.NewGray(image.Rect(0, 0, side, side))
-	rand.New(rand.NewSource(1)).Read(img.Pix)
-	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.NoCompression}
-	if err := enc.Encode(&buf, img); err != nil {
-		b.Fatal(err)
-	}
-	return buf.Bytes()
-}
+func noisePNG(b testing.TB, targetBytes int) []byte { return xtest.NoisePNG(b, targetBytes) }
 
 // BenchmarkPollTick measures what the engine does on EVERY tick today (the cost of polling):
 // ask which formats are present, read the content, hash it. It runs against a private Xvfb.

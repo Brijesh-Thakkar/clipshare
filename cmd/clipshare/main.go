@@ -112,6 +112,10 @@ func main() {
 	// on every machine.
 	engine.SetIdentity(senderID)
 
+	// A copy that cannot be synced is reported, not discarded in silence: this daemon has no UI, so a log line is
+	// the only way the user can learn that their copy was not shared (and why).
+	engine.SetOnSkip(logSkippedCopy(cfg.MaxPayloadSize))
+
 	// Initialize and bind the TCP server FIRST.
 	//
 	// Discovery needs to advertise this address so that other peers
@@ -189,11 +193,12 @@ func main() {
 		},
 		// Inline for small items, a ref for large ones; the copy time is when the user copied, even if the
 		// item was held before sending.
-		newSender(pulls.seal, transport.Send),
+		newSender(pulls.seal, newDeliver(cph)),
 		syncengine.DefaultHoldTTL,
 	)
 	registry.SetOnNewPeer(func(discovery.Peer) { dispatcher.PeerAppeared() })
 	registry.SetOnIncompatible(newIncompatibleBeaconLogger(time.Minute))
+	registry.SetOnUnusable(newUnusableBeaconLogger(5 * time.Minute))
 	go dispatcher.Run(ctx)
 
 	if err := registry.Start(ctx); err != nil {
@@ -238,6 +243,18 @@ func main() {
 				// password/corrupt, replay, stale timestamp, unsupported format);
 				// none contains payload bytes.
 				slog.Warn("rejected incoming clipboard message", "remote", remote.String(), "reason", err)
+				// Tell the sender, if the refusal came after authentication: from its side the send succeeded.
+				if a, ok := rejectionAck(err); ok {
+					sendAck(cph, senderID, reply, a)
+				}
+				return
+			}
+
+			// A node never applies a message that carries its own sender label: that is its own message come
+			// back (the old "dials itself" bug, a reflection, a loop), not a copy made by a peer.
+			if from == senderID {
+				slog.Warn("rejected incoming clipboard message", "remote", remote.String(), "reason", selfDeliveryReason)
+				sendAck(cph, senderID, reply, wire.Ack{Status: wire.AckRejected, Code: wire.CodeSelf, Detail: selfDeliveryReason})
 				return
 			}
 
@@ -246,10 +263,16 @@ func main() {
 			result, err := engine.ApplyRemote(ctx, item, from, syncengine.Meta{CopiedAt: copied.CopiedAt, Seq: copied.Seq})
 			if err != nil {
 				slog.Warn("failed to apply remote clipboard item", "err", err)
+				sendAck(cph, senderID, reply, wire.Ack{Status: wire.AckRejected, Code: wire.CodeOther, Detail: "the receiver could not write its clipboard: " + err.Error()})
 				return
 			}
 
+			if result == syncengine.Applied {
+				sendAck(cph, senderID, reply, wire.Ack{Status: wire.AckApplied})
+			}
+
 			if result == syncengine.Superseded {
+				sendAck(cph, senderID, reply, wire.Ack{Status: wire.AckSuperseded, Detail: "the receiver already holds a newer copy"})
 				// Two machines copied at about the same time (or an old item arrived late): the newest
 				// copy won, deterministically, on every machine. Metadata only.
 				slog.Info("kept a newer copy; ignored an older remote item",

@@ -9,7 +9,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
+	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 )
 
 // newRejectLogger returns a transport.Limits.OnReject callback that logs at
@@ -53,7 +55,29 @@ func newFrameErrorLogger(interval time.Duration) func(net.Addr, error) {
 		suppressed atomic.Int64
 	)
 
+	var (
+		bigLast       atomic.Int64
+		bigSuppressed atomic.Int64
+	)
+
 	return func(remote net.Addr, err error) {
+		if errors.Is(err, protocol.ErrPayloadTooLarge) {
+			// A frame over this node's limit is dropped before it is read, so it cannot be authenticated; but a peer that
+			// is configured with a larger max-payload-size sends exactly this, and from ITS side the copy was delivered.
+			// Debug-level was a silent discard of a legitimate copy.
+			now := time.Now().UnixNano()
+			last := bigLast.Load()
+			if now-last < int64(interval) || !bigLast.CompareAndSwap(last, now) {
+				bigSuppressed.Add(1)
+				return
+			}
+			slog.Warn("a message was dropped: it is larger than this node accepts",
+				"remote", remote.String(), "reason", err, "similar_suppressed", bigSuppressed.Swap(0),
+				"likely_cause", "the sending machine's max-payload-size is larger than this machine's",
+				"action", "give every machine the same -max-payload-size")
+			return
+		}
+
 		if !errors.Is(err, protocol.ErrLegacyFrame) && !errors.Is(err, protocol.ErrUnsupportedVersion) {
 			slog.Debug("dropped invalid frame", "remote", remote.String(), "reason", err)
 			return
@@ -97,5 +121,67 @@ func newIncompatibleBeaconLogger(interval time.Duration) func(host, reason strin
 
 		slog.Warn("a peer on this network cannot sync with this node",
 			"peer", host, "reason", reason, "action", "upgrade all ClipShare peers to the same version")
+	}
+}
+
+// newUnusableBeaconLogger returns the discovery callback for beacons that parse but cannot be used: an authentic one
+// whose clock is outside the freshness window, or one that fails authentication (usually a different password on the
+// other machine). This daemon has no UI, so a log line is the only way the operator can learn why two machines never
+// find each other. One line per host and kind per interval, bounded in memory, never containing anything but the
+// source address and the reason.
+func newUnusableBeaconLogger(interval time.Duration) func(host string, kind discovery.UnusableKind, detail string) {
+	type key struct {
+		host string
+		kind discovery.UnusableKind
+	}
+	var (
+		mu   sync.Mutex
+		last = map[key]time.Time{}
+	)
+
+	return func(host string, kind discovery.UnusableKind, detail string) {
+		mu.Lock()
+		now := time.Now()
+		k := key{host, kind}
+		if t, ok := last[k]; ok && now.Sub(t) < interval {
+			mu.Unlock()
+			return
+		}
+		if len(last) >= 64 { // bounded: forget everything rather than grow
+			last = map[key]time.Time{}
+		}
+		last[k] = now
+		mu.Unlock()
+
+		switch kind {
+		case discovery.KindClockSkew:
+			slog.Warn("a peer on this network cannot sync with this node: clock mismatch",
+				"peer", host, "reason", detail, "action", "correct the clock on one of the machines (enable NTP)")
+		case discovery.KindPeerTableFull:
+			slog.Warn("a peer was not added: the peer table is full and its copies will not be sent to it",
+				"peer", host, "detail", detail, "action", "stop unused ClipShare instances on this network")
+		case discovery.KindBadAuth:
+			slog.Warn("a discovery message from this network failed authentication and was ignored",
+				"peer", host, "likely_cause", "the other machine uses a different password",
+				"also_possible", "another program or a stranger is sending to the discovery port")
+		}
+	}
+}
+
+// logSkippedCopy reports a local copy that was not synced. Details are sizes, format names and error texts, never content.
+func logSkippedCopy(maxPayload int64) func(syncengine.Skip) {
+	return func(k syncengine.Skip) {
+		switch k.Reason {
+		case syncengine.SkipTooLarge:
+			slog.Warn("a copy was not synced: it is larger than the size limit",
+				"limit_bytes", maxPayload, "detail", k.Detail, "action", "raise -max-payload-size (at most 10481664) or copy less")
+		case syncengine.SkipUnsupportedFormat:
+			slog.Info("a copy was not synced: it is in a format ClipShare cannot carry",
+				"offered", k.Detail, "supported", "text and image/png")
+		case syncengine.SkipInvalidContent:
+			slog.Warn("a copy was not synced: its content is not valid for its format", "detail", k.Detail)
+		default:
+			slog.Warn("a copy was not synced: the clipboard could not be read", "detail", k.Detail)
+		}
 	}
 }

@@ -52,7 +52,8 @@ Example header (a text message whose sealed body is 60 bytes: 44 bytes of overhe
 | 2 | `ref` | **implemented** (debounced pull, section 11): announces an item whose bytes are sent only on request |
 | 3 | `fetch` | **implemented**: asks the announcing peer for the bytes behind a token |
 | 4 | `data` | **implemented**: the reply to a `fetch` on the same connection (the item, or an authenticated "gone") |
-| 0x05-0x0F | | reserved for further clipboard-transfer messages |
+| 5 | `ack` | **implemented** (section 11b): the receiver's reply to a `clip` or `ref` on the same connection |
+| 0x06-0x0F | | reserved for further clipboard-transfer messages |
 | 0x10-0x1F | | reserved for pairing / key agreement (a future Noise handshake) |
 | 0x20-0x7F | | unassigned |
 | 0x80-0xFF | | reserved for experiments, never assigned |
@@ -196,6 +197,20 @@ messages are sealed like a `clip` (the header, including the type, is authentica
 The sender holds one snapshot (the latest announced item) for at most 2 minutes. A receiver keeps one pending announcement,
 waits `pull_settle` after the last one, and fetches only the latest. Serving fetches is capped at 4 at a time; a requester
 checks the reply's length against its limit before reading.
+
+## 11b. Acknowledgements (`ack`)
+
+A receiver replies to every `clip` and `ref` with a sealed `ack` on the same connection (format 0). Plaintext: `[status (1)][code (1)][detail
+(0-200 bytes, UTF-8, never clipboard content)]`. Status: `0` applied (for a `ref`: scheduled for fetching), `1` superseded (authentic, but the
+receiver already holds a newer copy: not an error), `2` rejected. Codes: `1` clock mismatch, `2` replay, `3` too large, `4` unsupported,
+`5` invalid content or metadata, `6` the message carried the receiver's own sender label, `7` other.
+
+- An ack is sent only for refusals that happened **after authentication**. A message that fails authentication (wrong password, corrupt) gets
+  no reply: the sender is not provably a password holder, and a reply would be an oracle for guessing the password. A frame refused at the
+  transport (over the receiver's limit, bad header) is never read far enough to reply.
+- The sender waits up to 3 s. A receiver that predates acks closes the connection after handling the message; no reply is "delivered,
+  unacknowledged", never an error. Acks therefore do not change the protocol version.
+- A rejection is a WARN on the sender and the copy is not counted as delivered.
 
 ## 12. Not yet specified
 

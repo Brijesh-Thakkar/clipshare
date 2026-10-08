@@ -3,6 +3,9 @@ package x11
 import (
 	"context"
 	"fmt"
+	"log"
+	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,6 +15,20 @@ import (
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 )
+
+// The X protocol library writes its own diagnostics straight to stderr ("XGB: conn.go:69: Could not get authority
+// info: ..."), unlabelled and unlevelled. A missing ~/.Xauthority is normal (Xvfb, many setups), so that line appeared
+// in every daemon log and in the journal. They are routed through slog at DEBUG instead: still available when
+// diagnosing, never mistaken for a fault at the default level. Genuine failures are reported by this package's own
+// errors and by the engine's "change events ended" warning, not by this text.
+type xgbLogWriter struct{}
+
+func (xgbLogWriter) Write(p []byte) (int, error) {
+	slog.Debug("xgb", "detail", strings.TrimSpace(string(p)))
+	return len(p), nil
+}
+
+func init() { xgb.Logger = log.New(xgbLogWriter{}, "", log.Lshortfile) }
 
 // ownWriteWindow is how long after a Write the single selection-owner event that Write itself
 // causes is expected. An event inside the window while a Write is pending is ours and is not

@@ -66,7 +66,12 @@ const (
 	// TypeData carries (a chunk of) the bytes requested by a Fetch.
 	TypeData MessageType = 4
 
-	// 0x05-0x0F are reserved for further clipboard-transfer messages.
+	// TypeAck is the receiver's reply to a clip or ref on the SAME connection: whether it applied, kept a newer copy, or
+	// rejected the message and why. Sealed like everything else, so only a password holder can send one. A sender
+	// that gets no reply (a receiver that predates acks closes the connection) treats the delivery as unacknowledged.
+	TypeAck MessageType = 5
+
+	// 0x06-0x0F are reserved for further clipboard-transfer messages.
 	// 0x10-0x1F are reserved for pairing / key agreement (a future Noise
 	// handshake). 0x20-0x7F are unassigned. 0x80-0xFF are reserved for
 	// experiments and are never assigned.
@@ -82,13 +87,15 @@ func (t MessageType) String() string {
 		return "fetch"
 	case TypeData:
 		return "data"
+	case TypeAck:
+		return "ack"
 	}
 	return fmt.Sprintf("type(%d)", uint8(t))
 }
 
 // Known reports whether t is a message type defined by this version.
 func (t MessageType) Known() bool {
-	return t >= TypeClip && t <= TypeData
+	return t >= TypeClip && t <= TypeAck
 }
 
 // FormatID identifies the clipboard format of the item a message concerns.

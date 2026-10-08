@@ -260,3 +260,54 @@ func TestFetchServingIsBounded(t *testing.T) {
 		t.Fatalf("fetch after a slot was freed: %v", err)
 	}
 }
+
+// A ref or fetch carrying this node's own sender label is its own message come back: refused and reported, never
+// scheduled or answered.
+func TestRefAndFetchWithTheNodesOwnLabelAreRefused(t *testing.T) {
+	recv := newService(t, "pw", 2, 10) // its own label is {2}
+	addr := serve(t, recv)
+
+	rejected := make(chan string, 4)
+	recv.onReject = func(_ net.Addr, reason any) { rejected <- fmt.Sprint(reason) }
+	events := make(chan syncengine.PullEvent, 4)
+	recv.puller = syncengine.NewPuller(syncengine.PullConfig{
+		Settle: time.Hour,
+		Fetch: func(context.Context, syncengine.Announcement) (clipboard.Item, error) {
+			return clipboard.Item{}, errors.New("unexpected")
+		},
+		Newer: func([8]byte, syncengine.Meta) bool { return true },
+		Apply: func(context.Context, clipboard.Item, [8]byte, syncengine.Meta) (syncengine.Result, error) {
+			return 0, nil
+		},
+		OnEvent: func(e syncengine.PullEvent) { events <- e },
+	})
+	defer recv.puller.Stop()
+	recv.snaps.Put(clipboard.Item{Data: []byte("some announced content"), Format: clipboard.FormatText})
+
+	self := clipcrypto.SenderID{2}
+	good := clipboard.Item{Data: []byte("0123456789"), Format: clipboard.FormatText}
+	ref, _ := wire.NewRef(good, wire.CopyNow(), wire.Token{1}, 9999)
+	refMsg, _ := wire.SealRef(recv.cph, self, ref)
+	fetchMsg, _ := wire.SealFetch(recv.cph, self, wire.Token{1})
+
+	if err := transport.Send(context.Background(), addr, refMsg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transport.Request(context.Background(), addr, fetchMsg, 4096); err == nil {
+		t.Fatal("a fetch carrying the node's own label was answered")
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case why := <-rejected:
+			if !strings.Contains(why, "own sender label") {
+				t.Fatalf("rejected for the wrong reason: %s", why)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d of 2 self-delivered messages were reported", i)
+		}
+	}
+	if len(events) != 0 {
+		t.Fatal("a self-delivered ref scheduled a fetch")
+	}
+}

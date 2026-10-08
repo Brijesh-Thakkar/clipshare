@@ -183,8 +183,11 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 		logApplyEr  = "failed to apply remote clipboard item"       // authentic, but the clipboard refused it
 		logReplay   = "replayed message rejected"                   // crypto: ErrReplay
 		logSending  = "sending encrypted clipboard item"            // dispatcher reached a peer
+		logTooBig   = "larger than this node accepts"               // transport: an over-limit frame (WARN, throttled; was a silent debug drop)
 	)
-	outcomes := func() int { return count(logDropped) + count(logIncompat) + count(logRejects) + count(logApplyEr) }
+	outcomes := func() int {
+		return count(logDropped) + count(logIncompat) + count(logRejects) + count(logApplyEr) + count(logTooBig)
+	}
 	processed := 0
 	barrier := func(what string) {
 		t.Helper()
@@ -259,8 +262,12 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	// malformed at the framing level, 4 messages were rejected by crypto (the empty-body
 	// one, the wrong password, the garbage and the relabelled header), and the empty
 	// authentic one failed to apply.
-	if got := count(logDropped); got != 6 {
-		t.Fatalf("dropped-frame events = %d, want 6", got)
+	// Five stay quiet debug drops; the sixth, the 4 GiB claim, is now an over-limit WARN (it used to be a silent debug drop).
+	if got := count(logDropped); got != 5 {
+		t.Fatalf("dropped-frame events = %d, want 5", got)
+	}
+	if got := count(logTooBig); got != 1 {
+		t.Fatalf("over-limit warnings = %d, want 1 (the 4 GiB claim)", got)
 	}
 	if got := count(logIncompat); got != 1 {
 		t.Fatalf("incompatible-peer warnings = %d, want 1 (the pre-v3 frame)", got)
@@ -583,12 +590,23 @@ func startLoopbackNodeEnv(t *testing.T, bin, dir, name string, tcp, udp, peerUDP
 // startLoopbackNodeLevel is startLoopbackNode with an explicit -log-level.
 func startLoopbackNodeLevel(t *testing.T, bin, dir, name, level string, tcp, udp, peerUDP int, extraEnv ...string) *loopbackNode {
 	t.Helper()
+	return startLoopbackNodeWith(t, bin, dir, name, level, nil, tcp, udp, peerUDP, extraEnv...)
+}
+
+// startLoopbackNodeFlags is startLoopbackNode with extra daemon flags.
+func startLoopbackNodeFlags(t *testing.T, bin, dir, name string, tcp, udp, peerUDP int, flags ...string) *loopbackNode {
+	t.Helper()
+	return startLoopbackNodeWith(t, bin, dir, name, "debug", flags, tcp, udp, peerUDP)
+}
+
+func startLoopbackNodeWith(t *testing.T, bin, dir, name, level string, flags []string, tcp, udp, peerUDP int, extraEnv ...string) *loopbackNode {
+	t.Helper()
 
 	binDir := filepath.Join(dir, name+"-bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fake := "#!/bin/sh\ncase \"$*\" in\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *\" -o\"*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; cat \"$FAKE_CLIP_FILE\" ;;\n *\" -i\"*) cat > \"$FAKE_CLIP_FILE.tmp\" && mv \"$FAKE_CLIP_FILE.tmp\" \"$FAKE_CLIP_FILE\" ;;\nesac\n"
+	fake := "#!/bin/sh\ncase \"$*\" in\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *\" -o\"*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; d=\"$(cat \"$FAKE_CLIP_FILE\")\"; sleep ${FAKE_READ_DELAY:-0}; printf %s \"$d\" ;;\n *\" -i\"*) cat > \"$FAKE_CLIP_FILE.tmp\" && mv \"$FAKE_CLIP_FILE.tmp\" \"$FAKE_CLIP_FILE\" ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(binDir, "xclip"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -598,12 +616,13 @@ func startLoopbackNodeLevel(t *testing.T, bin, dir, name, level string, tcp, udp
 	}
 
 	n := &loopbackNode{clipFile: filepath.Join(dir, name+"-clip"), logs: &lockedBuffer{}}
-	n.cmd = exec.Command(bin,
+	args := []string{
 		"-listen", fmt.Sprintf("127.0.0.1:%d", tcp),
 		"-bcast-listen", fmt.Sprintf("127.0.0.1:%d", udp),
 		"-bcast", fmt.Sprintf("127.0.0.1:%d", peerUDP),
 		"-password-file", pw, "-interval", "50ms", "-log-level", level,
-	)
+	}
+	n.cmd = exec.Command(bin, append(args, flags...)...)
 	n.cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "DISPLAY=:fake", "FAKE_CLIP_FILE="+n.clipFile)
 	n.cmd.Env = append(n.cmd.Env, extraEnv...)
 	n.cmd.Stdout, n.cmd.Stderr = n.logs, n.logs

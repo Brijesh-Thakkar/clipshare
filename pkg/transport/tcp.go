@@ -344,3 +344,48 @@ func Request(
 
 	return reply, nil
 }
+
+// SendExpectingReply sends msg like Send and then waits up to wait for one reply on the same connection (an ack). Failing
+// to deliver is an error; a reply that does not come is NOT: a receiver that predates acks handles the message and closes
+// the connection, and a slow one is not worth holding the sender for, so (nil, nil) means "delivered, unacknowledged".
+// The reply's declared length is checked against maxBody before it is read.
+func SendExpectingReply(
+	ctx context.Context,
+	targetAddr string,
+	msg protocol.Message,
+	maxBody uint32,
+	wait time.Duration,
+) (*protocol.Message, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	defer cancel()
+
+	var dialer net.Dialer
+
+	conn, err := dialer.DialContext(dialCtx, "tcp", targetAddr)
+	if err != nil {
+		return nil, fmt.Errorf("dial %q: %w", targetAddr, err)
+	}
+	defer conn.Close()
+
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
+	if err := conn.SetWriteDeadline(time.Now().Add(DefaultTimeout)); err != nil {
+		return nil, fmt.Errorf("set write deadline: %w", err)
+	}
+
+	if err := protocol.WriteMessage(conn, msg); err != nil {
+		return nil, fmt.Errorf("send message: %w", err)
+	}
+
+	if err := conn.SetReadDeadline(time.Now().Add(wait)); err != nil {
+		return nil, nil
+	}
+
+	reply, err := protocol.ReadMessage(conn, maxBody)
+	if err != nil {
+		return nil, nil // closed without replying, timed out, or an unusable reply: delivered, unacknowledged
+	}
+
+	return &reply, nil
+}

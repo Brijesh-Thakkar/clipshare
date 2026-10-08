@@ -126,6 +126,11 @@ type Registry struct {
 	// beacon from a peer speaking another protocol version. The beacon is not registered.
 	onIncompatible func(host, reason string)
 
+	// onUnusable, if set, is called (never with mu held) for a beacon that parses but cannot be used, for a reason the
+	// operator can act on: its clock is outside the freshness window, or it fails authentication (a different
+	// password). Without it these beacons vanished silently and two machines simply never found each other.
+	onUnusable func(host string, kind UnusableKind, detail string)
+
 	mu    sync.RWMutex
 	conn  *net.UDPConn
 	peers map[string]Peer
@@ -163,6 +168,29 @@ func (r *Registry) SetOnNewPeer(f func(Peer)) {
 // Call before Start.
 func (r *Registry) SetOnIncompatible(f func(host, reason string)) {
 	r.onIncompatible = f
+}
+
+// UnusableKind says why a well-formed beacon could not be used.
+type UnusableKind int
+
+const (
+	// KindClockSkew: the beacon is AUTHENTIC (it needed the password) but its timestamp is outside the freshness
+	// window: the peer's clock, or this one's, is off by more than BeaconSkew. Messages between them would be
+	// refused for the same reason, so they cannot sync until a clock is fixed.
+	KindClockSkew UnusableKind = iota + 1
+
+	// KindBadAuth: the beacon is well-formed but does not verify. The usual cause is a different password on the
+	// other machine; it can also be another program or a stranger, which is why the daemon throttles the report.
+	KindBadAuth
+
+	// KindPeerTableFull: an authentic peer was not added because MaxPeers peers are already known. It will not receive
+	// this node's copies until another peer expires.
+	KindPeerTableFull
+)
+
+// SetOnUnusable registers the callback for UnusableKind reports. Call before Start.
+func (r *Registry) SetOnUnusable(f func(host string, kind UnusableKind, detail string)) {
+	r.onUnusable = f
 }
 
 // SetLegacyAuthenticator lets the registry authenticate beacons from the previous protocol
@@ -361,6 +389,16 @@ func (r *Registry) registerBeaconFrom(beacon Beacon, src *net.UDPAddr) {
 				r.onIncompatible(src.IP.String(), why)
 			}
 			return
+		case verdictStale:
+			if r.onUnusable != nil {
+				r.onUnusable(src.IP.String(), KindClockSkew, why)
+			}
+			return
+		case verdictBadAuth:
+			if r.onUnusable != nil {
+				r.onUnusable(src.IP.String(), KindBadAuth, "")
+			}
+			return
 		}
 	}
 
@@ -385,6 +423,8 @@ const (
 	verdictReject       verdict = iota // forged, stale, malformed: ignore silently
 	verdictAccept                      // authentic and speaks our protocol version
 	verdictIncompatible                // authentic, but speaks another protocol version
+	verdictStale                       // authentic, but its timestamp is outside the freshness window
+	verdictBadAuth                     // well-formed, but does not verify
 )
 
 // check authenticates an incoming beacon and says whether it may be registered.
@@ -408,7 +448,9 @@ func (r *Registry) check(b Beacon) (verdict, string) {
 
 	if r.auth.Verify(b.signingInput(), mac) {
 		if !fresh {
-			return verdictReject, ""
+			// age > 0: the beacon was stamped in the past, so the PEER's clock is behind ours (or the beacon is an old
+			// capture replayed; the wording says so).
+			return verdictStale, describeSkew(age)
 		}
 		switch {
 		case b.Proto == int(protocol.Version):
@@ -424,7 +466,22 @@ func (r *Registry) check(b Beacon) (verdict, string) {
 		return verdictIncompatible, fmt.Sprintf("peer speaks an OLDER protocol (before version 3; this build speaks %d)", protocol.Version)
 	}
 
-	return verdictReject, ""
+	return verdictBadAuth, ""
+}
+
+// describeSkew words a stale beacon's age for the operator. A genuine peer with a drifted clock and a replayed old
+// beacon look the same from here, so the text names both.
+func describeSkew(age time.Duration) string {
+	dir, d := "behind", age
+	if age < 0 {
+		dir, d = "ahead of", -age
+	}
+	size := d.Round(time.Second).String()
+	if d >= 2*time.Minute {
+		size = fmt.Sprintf("%d minutes", int(d.Round(time.Minute)/time.Minute))
+	}
+	return fmt.Sprintf("its clock appears to be about %s %s this machine's (sync needs the clocks within %s of each other; "+
+		"or this is an old beacon being replayed)", size, dir, beaconSkew)
 }
 
 func (r *Registry) registerBeacon(beacon Beacon) {
@@ -438,9 +495,13 @@ func (r *Registry) registerBeacon(beacon Beacon) {
 		return
 	}
 
-	peer, isNew := r.insertPeer(beacon)
+	peer, isNew, full := r.insertPeer(beacon)
 
 	// Notify OUTSIDE the lock: the callback may call back into the registry.
+	if full && r.onUnusable != nil {
+		r.onUnusable(hostOf(beacon.Addr), KindPeerTableFull, fmt.Sprintf("%d peers are already known", MaxPeers))
+	}
+
 	if isNew && r.onNewPeer != nil {
 		r.onNewPeer(peer)
 	}
@@ -449,7 +510,7 @@ func (r *Registry) registerBeacon(beacon Beacon) {
 // insertPeer records the beacon and reports whether its address is new to the
 // registry. When the table is full and the beacon would add a peer, nothing is
 // stored and isNew is false.
-func (r *Registry) insertPeer(beacon Beacon) (peer Peer, isNew bool) {
+func (r *Registry) insertPeer(beacon Beacon) (peer Peer, isNew, full bool) {
 	now := time.Now()
 
 	r.mu.Lock()
@@ -470,7 +531,7 @@ func (r *Registry) insertPeer(beacon Beacon) (peer Peer, isNew bool) {
 
 	existing, known := r.peers[beacon.ID]
 	if !known && !replaced && len(r.peers) >= MaxPeers {
-		return Peer{}, false
+		return Peer{}, false, true
 	}
 
 	peer = Peer{ID: beacon.ID, Addr: beacon.Addr, LastSeen: now}
@@ -479,7 +540,15 @@ func (r *Registry) insertPeer(beacon Beacon) (peer Peer, isNew bool) {
 	// New if we have not seen this id at this address; a changed address for a
 	// known id counts too.
 	isNew = replaced || !known || existing.Addr != beacon.Addr
-	return peer, isNew
+	return peer, isNew, false
+}
+
+// hostOf returns the host part of an address, or the address itself.
+func hostOf(addr string) string {
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return h
+	}
+	return addr
 }
 
 func (r *Registry) sweepLoop(ctx context.Context) {

@@ -26,15 +26,15 @@ type messageSender func(ctx context.Context, addr string, msg protocol.Message) 
 // how many peers accepted it. Logs carry sizes and addresses only, never clipboard
 // content.
 func newSender(seal sealFunc, deliver messageSender) syncengine.SendFunc {
-	return func(ctx context.Context, peers []string, item clipboard.Item, meta syncengine.Meta) int {
+	return func(ctx context.Context, peers []string, item clipboard.Item, meta syncengine.Meta) syncengine.SendResult {
 		if len(peers) == 0 {
-			return 0
+			return syncengine.SendResult{}
 		}
 
 		msg, err := seal(item, meta)
 		if err != nil {
 			slog.Error("failed to seal clipboard item", "err", err)
-			return 0
+			return syncengine.SendResult{}
 		}
 
 		slog.Debug("sending encrypted clipboard item", "bytes", len(msg.Body), "peers", len(peers))
@@ -42,6 +42,9 @@ func newSender(seal sealFunc, deliver messageSender) syncengine.SendFunc {
 		var (
 			wg        sync.WaitGroup
 			delivered atomic.Int32
+			rejected  atomic.Int32
+			reasonMu  sync.Mutex
+			reason    string
 		)
 
 		for _, addr := range peers {
@@ -55,6 +58,16 @@ func newSender(seal sealFunc, deliver messageSender) syncengine.SendFunc {
 				start := time.Now()
 
 				if err := deliver(ctx, addr, msg); err != nil {
+					if pr, ok := asRejection(err); ok {
+						// The peer got the copy and REFUSED it. From this side the send used to look successful.
+						slog.Warn("a peer rejected our copy", "peer", addr, "reason", pr.ack.Detail,
+							"kind", ackCodeName(pr.ack.Code), "hint", hintFor(pr.ack.Code))
+						rejected.Add(1)
+						reasonMu.Lock()
+						reason = pr.ack.Detail
+						reasonMu.Unlock()
+						return
+					}
 					// A peer may be temporarily unavailable; keep going.
 					if ctx.Err() == nil {
 						slog.Warn("failed to send clipboard", "peer", addr, "err", err)
@@ -69,6 +82,6 @@ func newSender(seal sealFunc, deliver messageSender) syncengine.SendFunc {
 
 		wg.Wait()
 
-		return int(delivered.Load())
+		return syncengine.SendResult{Delivered: int(delivered.Load()), Rejected: int(rejected.Load()), Reason: reason}
 	}
 }

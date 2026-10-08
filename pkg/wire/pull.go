@@ -222,3 +222,60 @@ func equalToken(b []byte, t Token) bool {
 	}
 	return x == 0
 }
+
+// AckStatus says what the receiver did with a message.
+type AckStatus uint8
+
+const (
+	AckApplied    AckStatus = 0 // written to the clipboard (or, for a ref, scheduled for fetching)
+	AckSuperseded AckStatus = 1 // authentic, but the receiver already holds a newer copy: nothing wrong
+	AckRejected   AckStatus = 2 // refused; Code and Detail say why
+)
+
+// AckCode classifies a rejection so the sender can word it and act on it.
+type AckCode uint8
+
+const (
+	CodeNone        AckCode = 0
+	CodeClockSkew   AckCode = 1 // the message timestamp is outside the receiver's window: a clock is off
+	CodeReplay      AckCode = 2
+	CodeTooLarge    AckCode = 3 // larger than the receiver's limit
+	CodeUnsupported AckCode = 4 // a format or message type the receiver cannot handle
+	CodeInvalid     AckCode = 5 // content invalid for its format, or malformed metadata
+	CodeSelf        AckCode = 6 // the message carries the receiver's own sender label
+	CodeOther       AckCode = 7
+)
+
+// MaxAckDetail bounds the human-readable detail an ack carries.
+const MaxAckDetail = 200
+
+// ErrBadAck: an ack with an unknown status or code, or no body.
+var ErrBadAck = errors.New("malformed ack")
+
+// Ack is the receiver's reply to a clip or ref. Detail is a short human-readable reason (never clipboard content).
+type Ack struct {
+	Status AckStatus
+	Code   AckCode
+	Detail string
+}
+
+// SealAck builds the TypeAck reply. Detail is truncated to MaxAckDetail bytes.
+func SealAck(c *crypto.Cipher, sender crypto.SenderID, a Ack) (protocol.Message, error) {
+	if len(a.Detail) > MaxAckDetail {
+		a.Detail = a.Detail[:MaxAckDetail]
+	}
+	p := append([]byte{byte(a.Status), byte(a.Code)}, a.Detail...)
+	return seal(c, sender, protocol.TypeAck, protocol.FormatNone, p)
+}
+
+// OpenAck authenticates an ack and decodes it.
+func OpenAck(c *crypto.Cipher, m protocol.Message) (Ack, crypto.SenderID, error) {
+	p, sender, err := open(c, m, protocol.TypeAck)
+	if err != nil {
+		return Ack{}, crypto.SenderID{}, err
+	}
+	if len(p) < 2 || AckStatus(p[0]) > AckRejected || AckCode(p[1]) > CodeOther || len(p)-2 > MaxAckDetail {
+		return Ack{}, crypto.SenderID{}, ErrBadAck
+	}
+	return Ack{Status: AckStatus(p[0]), Code: AckCode(p[1]), Detail: string(p[2:])}, sender, nil
+}

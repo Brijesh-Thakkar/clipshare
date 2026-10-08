@@ -3,37 +3,21 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/secret"
 )
 
-// resolvePassword picks the pre-shared password from -password-file
-// (preferred) or the deprecated -password flag. Warnings go to warn.
-func resolvePassword(
-	flagValue string,
-	filePath string,
-	loader secret.Loader,
-	warn io.Writer,
-) (string, error) {
-	switch {
-	case flagValue != "" && filePath != "":
-		return "", errors.New("use only one of -password and -password-file")
-
-	case filePath != "":
-		pw, err := loader.Load(filePath)
-		if err != nil {
-			return "", fmt.Errorf("-password-file: %w", err)
-		}
-		return pw, nil
-
-	case flagValue != "":
-		fmt.Fprintln(warn, "WARNING: -password is DEPRECATED and insecure: the password is visible to "+
-			"every local user via `ps` and /proc/<pid>/cmdline, and is saved in your shell history. "+
-			"Use -password-file <path> (mode 0600) or -password-file - to read it from stdin.")
-		return flagValue, nil
-
-	default:
-		return "", errors.New("a password is required: use -password-file <path> (or - for stdin)")
+// resolvePassword loads the pre-shared password from the file named by -password-file ("-" reads stdin). It is the only way to supply it:
+// the -password flag was removed in v1.0.0 because a secret on the command line is visible to every local user.
+func resolvePassword(filePath string, loader secret.Loader) (string, error) {
+	if filePath == "" {
+		return "", errors.New("a password is required: use -password-file <path> (a file only you can read), or -password-file - to read it from stdin")
 	}
+
+	pw, err := loader.Load(filePath)
+	if err != nil {
+		return "", fmt.Errorf("-password-file: %w", err)
+	}
+
+	return pw, nil
 }

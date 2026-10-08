@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -220,6 +221,31 @@ func TestInstallScriptRejectsUnknownInput(t *testing.T) {
 	for _, args := range [][]string{{}, {"frobnicate"}, {"install", "--bogus"}, {"uninstall", "--bogus"}} {
 		if _, err := e.run(args...); err == nil {
 			t.Errorf("%v: accepted", args)
+		}
+	}
+}
+
+// BREAKING in v1.0.0: the real binary refuses -password, exits with the configuration-error status (so a supervisor does not restart-loop it) and
+// says exactly what to use instead, without echoing what the user typed.
+func TestTheRemovedPasswordFlagIsRefusedByTheBinary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	bin := buildDaemon(t, t.TempDir())
+
+	for _, args := range [][]string{{"-password", "typed-secret-sentinel"}, {"-password=typed-secret-sentinel"}} {
+		out, err := exec.Command(bin, args...).CombinedOutput()
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 78 {
+			t.Errorf("%v: exit = %v, want 78", args, err)
+		}
+		for _, want := range []string{"removed", "-password-file", "stdin"} {
+			if !strings.Contains(string(out), want) {
+				t.Errorf("%v: output lacks %q: %s", args, want, out)
+			}
+		}
+		if strings.Contains(string(out), "typed-secret-sentinel") {
+			t.Errorf("%v: the secret was echoed", args)
 		}
 	}
 }

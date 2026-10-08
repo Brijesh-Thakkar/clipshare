@@ -1566,6 +1566,21 @@ under 10 KB, where compression is irrelevant), and real-desktop screenshot sizes
 5. *Interoperability.* A sender compresses only if the peer advertises support (an ack bit or a beacon capability); otherwise it sends uncompressed. Mixed networks keep working.
 6. *Measurement gate.* Re-run `benchmarks/compress` on the chosen algorithm inside the daemon (including the receiver's cap) and record the end-to-end effect before merging.
 
+## 2026-10-08 — v1.0.0 prep: the -password flag is REMOVED (BREAKING)
+
+**Decision (owner, closing RELEASE-SCOPE D1).** `-password` is deleted; `-password-file <path>` (and `-password-file -` for stdin) is the only way to supply the secret.
+A secret on the command line is visible to every local user (`ps`, `/proc/<pid>/cmdline`) and stays in the shell history; the flag had been deprecated since M1. The cheapest
+moment to delete an insecure flag is before 1.0, because afterwards removing it is a breaking change of a released interface.
+**What a user who still passes it sees.** The flag stays DEFINED internally, as a boolean that never fails to parse, only so that the generic "flag provided but not defined"
+(and the `invalid value "<your secret>" for flag -password` message of a failing value flag, which would echo the secret) never appears. Any spelling (`-password X`, `--password X`,
+`-password=X`, a bare `-password`) ends in one error: it was removed in v1.0.0 and why, the exact replacement (a 0600 file and `-password-file`, or `-password-file -` for stdin),
+that every machine needs the same password, and exit status 78 (configuration error: a supervisor does not restart-loop it). The secret typed is never echoed. `-config -password`
+(a value that merely looks like the flag) is not mistaken for it. `-h` still lists `-password` as removed, which the README-vs-code test requires the README table to mention.
+**Changed with it:** README, THREAT_MODEL, STATUS, unit and daemon-level tests (the real binary exits 78 with the message). The one remaining use is the netns harness's NEGATIVE CONTROL,
+which runs a binary built from the commit before the discovery fix; that binary predates `-password-file`, so it is given a throwaway secret the old way inside a private namespace (commented there).
+**Evidence.** Mutants (compiled, failed a named test): removal check disabled fails the unit and daemon tests; making the flag a value flag fails the "bare `-password`" case (added after
+that mutant survived the first set of cases).
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

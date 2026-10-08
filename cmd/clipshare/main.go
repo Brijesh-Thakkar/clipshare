@@ -49,7 +49,7 @@ func main() {
 		fatalConfig("%v", err)
 	}
 
-	pw, err := resolvePassword(opts.password, opts.passwordFile, secret.NewLoader(), os.Stderr)
+	pw, err := resolvePassword(opts.passwordFile, secret.NewLoader())
 	if err != nil {
 		fatalConfig("%v", err)
 	}

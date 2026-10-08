@@ -192,7 +192,8 @@ start_daemon() {
       -password-file "$TMP/secret" -interval 200ms -clipboard-backend xclip -log-level debug \
       > "$TMP/$name.log" 2>&1 &
   else
-    # Pre-fix daemon: original flag set, password on the command line.
+    # Pre-fix daemon: the commit BEFORE the discovery fix predates -password-file, so the negative control must give it the secret the old way. This is the
+    # only place the removed flag is still used, against a throwaway password inside a private namespace.
     ip netns exec "$ns" env "PATH=$TMP/fakebin:$PATH" "DISPLAY=:fake" "FAKE_CLIP_FILE=$TMP/clip-$name" \
       "$bin" -listen ":${TCP_PORT}" -bcast "$bcast" -bcast-listen ":${UDP_PORT}" \
       -password "$PASSWORD" -interval 200ms \

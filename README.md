@@ -71,8 +71,8 @@ for the full picture and [`SECURITY.md`](SECURITY.md) to report a vulnerability.
 - This version is **not wire-compatible** with earlier versions.
 - Behaviour across two real machines has not yet been verified on real hardware.
 
-**Keep the password off the command line.** `-password` is deprecated: it is
-visible to other users via `ps` and stays in your shell history. Use a file:
+**The password goes in a file, never on the command line.** The `-password` flag was **removed in v1.0.0** (a secret on the command line is visible to every
+local user via `ps` and `/proc/<pid>/cmdline`, and stays in your shell history); passing it is an error that tells you what to do. Use a file:
 
 ```bash
 umask 077
@@ -320,7 +320,7 @@ authoritative flag list.
 | `-pull-settle` | `pull_settle` | `2s` | How long a receiver waits for a newer announcement before fetching the latest (100ms to 1m) |
 | `-config` | n/a | see below | Path to a YAML config file |
 | `-password-file` | **not allowed in YAML** | none | **A password source is required.** File holding the shared password (mode 0600, owned by you); `-` reads stdin |
-| `-password` | **not allowed in YAML** | none | **Deprecated and insecure** (visible in `ps` and shell history). Use `-password-file` |
+| `-password` | n/a | removed | **Removed in v1.0.0 (breaking).** Passing it is an error that explains what to use instead: `-password-file` |
 
 ### Config file
 

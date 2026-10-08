@@ -27,7 +27,7 @@ window or tray icon: its log is the only way it talks to you. Out of scope for t
 - **Acknowledgements:** the receiver tells the sender when it refused a copy (clock mismatch, size limit, ...); a copy refused three times is dropped with one warning.
 - **No silent failures:** every copy that is not synced, and every peer that cannot be used, is reported in the log with the reason and what to do (README: "What ClipShare tells you").
 - **systemd user service** (`Type=notify`, credential-based password, hardening directives), installer, `clipshare -version`, YAML configuration and flags, `-password-file`.
-- **Tests:** unit, daemon-level end-to-end, GTK 3 applications as clipboard producers and consumers, INCR transfers, a network-namespace harness with a negative control, a real-systemd test, fuzzing (about 3 hours per parser target, no findings).
+- **Tests:** unit, daemon-level end-to-end, GTK 3 applications as clipboard producers and consumers, INCR transfers, a network-namespace harness with a negative control, a real-systemd test, fuzzing (six targets, about 3.7 hours each in three rounds of 65, 125 and 32 minutes, the last on the release commit; no findings).
 
 ### BREAKING changes (relative to the original 2026-09-30 release)
 

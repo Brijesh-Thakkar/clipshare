@@ -1702,3 +1702,13 @@ The owner chose **v2.0.0** for the release this work prepares (my recommendation
 **Test:** `TestIdleResidentMemoryIsFarBelowTheArgon2idTable` (real daemon, real process; reads `VmRSS` once it is listening, requires < 32 MiB). It failed at 73 MiB before the change and passes at 8 MiB after; the limit is half the table, wide enough for other allocations to grow without false alarms, tight enough that the table being retained cannot pass. It says nothing about the startup peak, by design.
 
 **D2 (compression) is decided by the owner: post-2.0**, per the M4 measurement. RELEASE-SCOPE marks it done; nothing is built for the tag.
+
+## 2026-10-08 - Final test pass on the intended v2.0.0 commit (ef147bc)
+
+Run on `ef147bc65fe46d45fce94dcfeb5e18e46a590590` (`main` after PR #14), go1.26.0, the development machine (Ubuntu, GNOME): build, vet and gofmt clean; `go test -race ./...` with Xvfb and GTK required: all ok; `-race -count=5 ./test/e2e/` with `CLIPSHARE_REQUIRE_BWRAP=1`: ok (574 s); `-race -count=5` and `-count=20` on `./pkg/sync/...`: ok; `systemd-test.sh`: all PASS; the owner's netns suite with `NETNS_REQUIRE_X11=1` on the PR branch: scenarios 1-4 and the negative control PASS; CI on `main`: green (run 37793842980); the owner's reinstall from `main` showed `Memory 9.8M`, peak 75.4M, as measured here.
+
+Fuzz round, 32 minutes per target, the six targets in parallel with 2 workers each, started 2026-10-08 15:01 UTC, **no findings, exit 0, and no files added to the repository**: `FuzzParseHeader` 102,201,352 executions; `FuzzReadMessage` 84,209,149; `FuzzOpenPullMessages` 68,886,882; `FuzzParseBeacon` 52,568,958 (corpus 440, by far the richest); `FuzzDecrypt` 20,569,713; `FuzzRoundTrip` 8,081,350 (the Argon2id-free path is cheap, the AEAD round trip is not). Cumulative over three rounds (65, 125 and 32 minutes) each target has had about 3.7 hours. Limits as before: nothing fuzzes the transport or the daemon end to end, and corpora are not committed. Logs: `~/.cache/clipshare-fuzz3`.
+
+Checked from the repository while doing this: CI on `main` is green; the old `v1.0.0` GitHub Release had an EMPTY body (the warning paragraph was not on it yet); only `origin/main` remains on the remote and only `main` locally; `m4-compression-measured` is on `origin`.
+
+`RELEASE-SCOPE.md` section 5 now holds the exact tag and release commands (tested up to, but not including, anything that tags, pushes or publishes) and says what the last docs PR must change, notably every "Gate A is not done" statement.

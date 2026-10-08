@@ -152,7 +152,7 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 | ~~Scenarios 3-4 of the netns harness~~ | **Verified 2026-10-04 on real root namespaces (owner's run): scenarios 1-4 and the negative control all pass.** Scenarios 3-4: two nodes with separate network stacks AND separate X servers (verified over the daemon's own connection route by `xprobe`), text and PNG both ways byte-identical, 1 MiB text, announce/fetch (both nodes served fetches) and inline, no WARN lines. They were first failing because of two stacked HARNESS defects (a shared X socket file, then an isolation check that could not see namespaced sockets), not daemon bugs. Still NOT Gate A. |
 | Real X applications | **Partly closed in M3.5:** GTK 3 (PyGObject) as producer and consumer, a manager-like program, and foreign INCR owners/requestors are automated. **Still unverified:** Qt applications, Firefox/Chromium, LibreOffice, a real clipboard-manager daemon, real screenshots, any Wayland-native client. Manual checklist: `docs/REAL_APPS.md`. |
 | INCR with a real browser/Qt application | INCR itself is proven with a forced foreign owner and with GTK; a browser's or Qt's own INCR behaviour is not. |
-| Fuzzing | Closed to the extent of 65 minutes per target (and a 125-minute second round, see `DECISIONS.md`), no findings. Not closed: nothing fuzzes the transport or the daemon end to end, and corpora are not committed. |
+| Fuzzing | Closed to the extent of 65 minutes per target, a 125-minute second round and a 32-minute third round on the release commit `ef147bc` (six targets; see `DECISIONS.md` and `RELEASE-SCOPE.md` item 12), no findings. Not closed: nothing fuzzes the transport or the daemon end to end, and corpora are not committed. |
 
 ## 5. Standing project rules
 

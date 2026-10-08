@@ -139,6 +139,15 @@ cd clipshare
 go build -o bin/clipshare ./cmd/clipshare
 ```
 
+**Release build, with the version stamped in** (this is what a release uses; `clipshare -version` then reports it):
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(git describe --tags --always --dirty) -X main.commit=$(git rev-parse --short HEAD) -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o bin/clipshare ./cmd/clipshare
+./bin/clipshare -version    # clipshare v1.0.0 (commit abc1234, built 2026-..., go1.26, protocol 3)
+```
+
+A plain `go build` works too and reports `dev` and `unknown`.
+
 ---
 
 ## Quick Start
@@ -318,6 +327,7 @@ authoritative flag list.
 | `-clipboard-backend` | `clipboard_backend` | `auto` | How clipboard changes are detected: `auto` uses X11 change events when available (no polling, and copying identical content again is noticed) and falls back to polling; `xclip` always polls every `-interval` |
 | `-pull-threshold` | `pull_threshold` | `262144` | Items of at least this many bytes are announced with a small message and sent only when a receiver asks for them (**debounced pull**: copying several large items in a row transfers only the last). `0` sends everything inline. This is not lazy transfer: receivers ask after a short delay, not when you paste |
 | `-pull-settle` | `pull_settle` | `2s` | How long a receiver waits for a newer announcement before fetching the latest (100ms to 1m) |
+| `-version` | n/a | off | Print the version, commit, build date and wire protocol, then exit |
 | `-config` | n/a | see below | Path to a YAML config file |
 | `-password-file` | **not allowed in YAML** | none | **A password source is required.** File holding the shared password (mode 0600, owned by you); `-` reads stdin |
 | `-password` | n/a | removed | **Removed in v1.0.0 (breaking).** Passing it is an error that explains what to use instead: `-password-file` |

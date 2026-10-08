@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"log/slog"
 	"net"
@@ -31,6 +32,10 @@ func main() {
 	opts, err := parseOptions(os.Args[1:], os.Stderr)
 	if err != nil {
 		if isHelp(err) {
+			os.Exit(0)
+		}
+		if errors.Is(err, errShowVersion) {
+			fmt.Println(versionString())
 			os.Exit(0)
 		}
 		// Exit status 78 (see fatalConfig) tells a supervisor not to retry.

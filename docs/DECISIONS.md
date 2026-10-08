@@ -1596,6 +1596,14 @@ The owner enabled GitHub private vulnerability reporting. The "not confirmed to 
 sends reporters to the Security tab's "Report a vulnerability" flow (direct link to the advisory form) and describes the supported versions as "the latest release and current main". I could not verify the setting from here;
 before the tag, submit one test report from another account to confirm the flow works (RELEASE-SCOPE item 2).
 
+## 2026-10-08 — v1.0.0 prep: `-version`
+
+`clipshare -version` prints `clipshare <version> (commit <hash>, built <UTC time>, <go version>, protocol <n>)` and exits 0 before anything that needs a password or a display (the protocol number is included because every peer
+must speak the same one). Version, commit and date are stamped at build time with `-ldflags "-X main.version=... -X main.commit=... -X main.date=..."`; an unstamped build says `dev` and `unknown` rather than guessing (I did not read
+`debug.ReadBuildInfo`: a plain `go build` would then print a commit in some trees and not in others, and tests would depend on the checkout). The README documents the exact release build command, and the drift test goes further than the
+flag table: it takes the `-X` variable names FROM THE README, builds the daemon with that shape, and requires the values in `-version`, because the linker silently ignores a `-X` for a variable that does not exist, so a rename in the
+code would otherwise leave every release reporting `dev`. Mutants (compiled, failed): a README variable misspelled; the date ignored by `versionString`.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

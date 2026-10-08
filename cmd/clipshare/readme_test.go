@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -87,5 +89,63 @@ func TestREADMEMatchesTheCode(t *testing.T) {
 	// The README must not advertise a YAML password key as valid.
 	if strings.Contains(readme, "\npassword:") {
 		t.Error("README shows a password in YAML")
+	}
+}
+
+// The README's release build command stamps the version with -ldflags "-X main.NAME=...". If a variable is renamed in the code, or the command rots, the
+// binary would silently report "dev"/"unknown". So the test takes the variable names FROM THE README, builds with exactly that shape (values replaced by
+// sentinels, since the real ones come from git), and requires the sentinels in `-version`.
+func TestREADMEBuildCommandStampsTheVersion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the daemon")
+	}
+	raw, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var cmdLine string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, "go build") && strings.Contains(line, "-ldflags") {
+			cmdLine = line
+			break
+		}
+	}
+	if cmdLine == "" {
+		t.Fatal("the README has no `go build ... -ldflags` release command")
+	}
+
+	names := regexp.MustCompile(`-X (main\.[A-Za-z]+)=`).FindAllStringSubmatch(cmdLine, -1)
+	want := map[string]string{"main.version": "v0.0.0-readme-sentinel", "main.commit": "c0ffee1", "main.date": "2001-02-03T04:05:06Z"}
+	got := map[string]bool{}
+	var flags []string
+	for _, m := range names {
+		v, ok := want[m[1]]
+		if !ok {
+			t.Errorf("the README stamps %s, which the code does not define", m[1])
+			continue
+		}
+		got[m[1]] = true
+		flags = append(flags, "-X "+m[1]+"="+v)
+	}
+	for name := range want {
+		if !got[name] {
+			t.Errorf("the README build command does not stamp %s", name)
+		}
+	}
+
+	out := filepath.Join(t.TempDir(), "clipshare")
+	build := exec.Command("go", "build", "-ldflags", strings.Join(flags, " "), "-o", out, ".")
+	if b, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build with the README's variables: %v\n%s", err, b)
+	}
+	ver, err := exec.Command(out, "-version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("-version: %v\n%s", err, ver)
+	}
+	for _, s := range want {
+		if !strings.Contains(string(ver), s) {
+			t.Errorf("-version does not show %q: %s", s, ver)
+		}
 	}
 }

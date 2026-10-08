@@ -44,6 +44,8 @@ func parseOptions(args []string, usageOut io.Writer) (*options, error) {
 	configPath := fs.String("config", "", "path to a YAML config file (default: $XDG_CONFIG_HOME/clipshare/config.yaml or ~/.config/clipshare/config.yaml)")
 	passwordFile := fs.String("password-file", "", "file containing the shared password (mode 0600, owned by you); \"-\" reads stdin")
 
+	showVersion := fs.Bool("version", false, "print the version, commit, build date and wire protocol, then exit")
+
 	// -password was removed in v1.0.0 (BREAKING). It stays defined only so that someone still passing it gets an exact
 	// instruction instead of "flag provided but not defined". It is a boolean flag so that a following secret is never taken as
 	// its value, and Set never fails, so the flag package never echoes the secret back in an "invalid value" message.
@@ -52,6 +54,9 @@ func parseOptions(args []string, usageOut io.Writer) (*options, error) {
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
+	}
+	if *showVersion {
+		return nil, errShowVersion
 	}
 	if removed.used {
 		return nil, errPasswordFlagRemoved

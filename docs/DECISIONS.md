@@ -1664,3 +1664,7 @@ Documents that still use "v1.0.0" as the name of this release (RELEASE-SCOPE's t
 - ~~Six tests with the "sleep, then assert nothing happened" shape~~ — all fixed and shown falsifiable in M2.6.
 - OPEN QUESTION: the 30 s hold TTL (entry above). UX papercut: identical re-copies are not detected (entry above).
 - Consolidated list of everything still open: `docs/STATUS.md`.
+
+## 2026-10-08 - CI failure on main after PR #13: a racy test, not a product bug
+
+`TestOwnWritesAreNotReportedAsCopies` failed on the GitHub runner. It asked the X server who owned the selection right after the foreign `xclip` returned. `xclip` returns before it has claimed the selection, so on a slow machine the answer was still OUR write's window and the (correct) foreign event was judged "our own write". Reproduced locally only under heavy CPU load (several failures in 150 runs; none idle). The product code was right: the debug trace showed exactly one event, from the foreign window. The test now waits until its own write is the owner, learns that window, and requires the first reported event to come from a different one; 300 runs under load pass, and with the own-write filter disabled it fails by name. Only the test changed. Note: CI has no bubblewrap, so the no-network beacon test SKIPS there; it is verified on the development machine only.

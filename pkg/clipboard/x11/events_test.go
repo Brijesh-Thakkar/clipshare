@@ -122,15 +122,35 @@ func TestOwnWritesAreNotReportedAsCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// xclip returns before it has claimed the selection, so wait until our write really is the owner and learn its window.
+	// (Asking who owns the selection after the foreign copy instead returns OUR window whenever the foreign xclip is slow.)
+	var mine uint32
+	for deadline := time.Now().Add(5 * time.Second); mine == 0; {
+		if mine = owner(t, display); mine == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("our write never became the selection owner")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
 	// 2. Now a foreign copy. Events arrive in order on one connection, so if our own write leaked,
-	//    it is recorded BEFORE this one. We find the foreign owner's window id and require that the
-	//    first recorded event is the foreign one and that it is the only one.
+	//    it is recorded BEFORE this one: the first recorded event must come from a different window than ours.
 	setRaw(t, display, "UTF8_STRING", []byte("copied by another application"))
-	foreign := fmt.Sprint(owner(t, display))
 
 	got := rec.waitCount(t, 1)
-	if len(got) != 1 || ownerOf(got[0]) != foreign {
-		t.Fatalf("events = %v, want exactly one, from the foreign owner (window %s): our own write was reported", got, foreign)
+	if ownerOf(got[0]) == fmt.Sprint(mine) {
+		t.Fatalf("events = %v, the first is from our own write's window %d: our own write was reported", got, mine)
+	}
+	// And it is the foreign copy that is reported, exactly once: the selection ends up owned by the window the event names.
+	for deadline := time.Now().Add(5 * time.Second); fmt.Sprint(owner(t, display)) != ownerOf(got[0]); {
+		if time.Now().After(deadline) {
+			t.Fatalf("event %v does not name the final owner of the selection", got[0])
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := len(rec.snapshot()); n != 1 {
+		t.Fatalf("%d events, want exactly one: %v", n, rec.snapshot())
 	}
 }
 

@@ -88,7 +88,7 @@ func TestCIRunsTheChecksTheReleaseDependsOn(t *testing.T) {
 		}
 	}
 	if strings.Contains(raw, "darwin") {
-		t.Error("the workflow still builds for macOS, which is out of scope for v1")
+		t.Error("the workflow still builds for macOS, which is out of scope for v2")
 	}
 
 	// 3. The network-namespace job blocks merges, and its image scenarios cannot silently skip.

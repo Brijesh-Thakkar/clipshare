@@ -294,7 +294,7 @@ done
 
 log
 if [ "$FAILURES" -eq 0 ]; then
-  log "ALL PASSED (see any NOTE/SKIP lines above for what was not verified). Not covered: logout/login persistence and other desktops; see the manual checklist in the README."
+  log "ALL PASSED (see any NOTE/SKIP lines above for what was not verified). Not covered here: logout/login and reboot persistence (checked once by hand on GNOME with Linger=yes; Linger=no and other desktops are untested) - see the manual checklist in the README and docs/STATUS.md."
   exit 0
 fi
 log "$FAILURES CHECK(S) FAILED"

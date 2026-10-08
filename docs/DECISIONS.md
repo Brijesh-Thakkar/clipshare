@@ -1668,3 +1668,37 @@ Documents that still use "v1.0.0" as the name of this release (RELEASE-SCOPE's t
 ## 2026-10-08 - CI failure on main after PR #13: a racy test, not a product bug
 
 `TestOwnWritesAreNotReportedAsCopies` failed on the GitHub runner. It asked the X server who owned the selection right after the foreign `xclip` returned. `xclip` returns before it has claimed the selection, so on a slow machine the answer was still OUR write's window and the (correct) foreign event was judged "our own write". Reproduced locally only under heavy CPU load (several failures in 150 runs; none idle). The product code was right: the debug trace showed exactly one event, from the foreign window. The test now waits until its own write is the owner, learns that window, and requires the first reported event to come from a different one; 300 runs under load pass, and with the own-write filter disabled it fails by name. Only the test changed. Note: CI has no bubblewrap, so the no-network beacon test SKIPS there; it is verified on the development machine only.
+
+## 2026-10-08 - Only copies made after the daemon started are synced
+
+**Found on a real install:** the daemon logged "no peer is reachable yet; holding the copy" in the same second it started, because whatever the clipboard already held was treated as a fresh copy (event mode processed it once "as polling's first tick did"; polling reported it on the first tick). An old item - possibly a password copied hours earlier - was then sent to the next peer to appear. After a reboot, with an empty clipboard, it did not happen, which is why it only showed up once.
+
+**Decision (the owner proposed it; I agree):** what the clipboard holds when the watcher starts is recorded, not reported. Polling stores its hash as the baseline (so no first-tick report); event mode reports only on events. The daemon says so once, at INFO, with format and size but never content ("the clipboard already held something when the daemon started; it is not synced, only copies made from now on are"), so the behaviour is not a silent surprise, and the README's log table lists the line. Costs: a user who starts the daemon and expects the item they copied a minute ago to be sent must copy it again. Not a security trade: fewer things leave the machine than before.
+
+**Details that are easy to get wrong:**
+- The baseline is taken AFTER subscribing to events, so a copy made between subscribing and the baseline read is still an event and is reported.
+- It is NOT taken again when event mode ends and the engine falls back to polling: a real copy made during the switch would be swallowed. (A unit test caught this.)
+- A baseline read that fails or finds the clipboard empty records nothing; the first successful read afterwards is a copy. A clipboard owner that stalls during the startup read delays the watcher start by the backend's read timeout; shutdown still interrupts it.
+- Polling cannot tell "the same text copied again" from "unchanged", before or after this change; event mode can, and still reports an identical re-copy after startup.
+
+**Tests:** unit tests for both modes; daemon-level `TestWhatTheClipboardHeldAtStartupIsNotSynced` (real daemon, real xclip, private Xvfb, genuine signed peer) copies an old item BEFORE the daemon exists and requires that the first item the peer ever receives is the new copy; delivery order makes it a positive check. Mutation-checked: restoring either behaviour (event mode reporting the startup content; polling not recording the baseline) failed exactly its own subtest. Nine older tests that encoded the old behaviour ("content present at start is reported") were rewritten on purpose to copy after an `awaitStarted` signal instead. A debug-level "a peer appeared" log line was added so the test can wait for discovery.
+
+## 2026-10-08 - Renamed to v2.0.0 (decision D3, by the owner)
+
+The owner chose **v2.0.0** for the release this work prepares (my recommendation in the entry on "the version number problem"). A tag `v1.0.0` already exists on `origin` (2026-09-30, `240fd92`, the original unhardened code); it is not touched.
+
+**How to read the older entries.** This file is append-only, so entries written before this decision keep their wording. Where they say "v1.0.0 prep", "removed in v1.0.0", "not worth building for v1.0.0" or "v1.x", they mean THIS release, now v2.0.0 (the exception is any sentence that names the tag by its commit or date, which means the old tag). Current documents were renamed: `RELEASE-SCOPE.md` (title, sections, D3 now decided), `CHANGELOG.md` (section `[2.0.0] - unreleased`), `CONTRIBUTING.md`, `MEASUREMENTS.md`, `THREAT_MODEL.md`, the README's `-version` example and two test comments. Not renamed on purpose: "v1" in the crypto and wire history (the SHA-256 key scheme and the unsigned-beacon protocol that were really version 1), the `jezek/xgb v1.3.1` dependency, and `STATUS.md`'s table row for the pre-existing tag.
+
+**Still the owner's:** creating the `v2.0.0` tag and the GitHub Release, and the date in the CHANGELOG heading. The assistant does not tag.
+
+**Warning paragraph for the old tag's GitHub Release** (to be pasted into the existing "Release v1.0.0" page; nothing is changed on GitHub by the assistant):
+
+> **Warning: do not use this release.** v1.0.0 is the original, unhardened code, and its README claims more than the code did. The encryption key is a plain, unsalted SHA-256 of the shared password (not Argon2id, as the README said), so a captured message lets an attacker try passwords at billions of guesses per second; there is no replay protection; peer announcements are unauthenticated, so any host on the LAN can add or overwrite peers; there are no limits on connections or on what a hostile host can make it do; the password is passed on the command line, where every local user can read it; and some failures lose copies without saying so. It cannot talk to current versions (different wire protocol), and some of its flags no longer exist. Use **v2.0.0** or later; the CHANGELOG lists what changed and what is still not verified.
+
+## 2026-10-08 - Return the Argon2id table to the OS after startup; D2 decided (owner decisions)
+
+**Idle memory.** A real install reported 68 MB idle against a design target of under 50. Measured (`MEASUREMENTS.md` section 7): the Go runtime kept the 64 MiB derivation table resident forever (73 MiB resident, 8 MiB without it). The owner decided: add `debug.FreeOSMemory()` once, right after `NewCipher`, with a comment saying why. The 50 MB target is about **steady-state idle**, not the startup peak, so the ~70 MB peak while the key is derived is accepted; the Argon2id parameters are NOT weakened to lower it (t=3, 64 MiB, p=4 unchanged, same key).
+**Result:** resident 73 -> 8 MiB once listening; cgroup `MemoryCurrent` (transient user service, as `systemctl` reports) 67 -> 3 MiB; `MemoryPeak` unchanged at 68-69 MiB, which the README and MEASUREMENTS now explain so nobody mistakes it for a leak.
+**Test:** `TestIdleResidentMemoryIsFarBelowTheArgon2idTable` (real daemon, real process; reads `VmRSS` once it is listening, requires < 32 MiB). It failed at 73 MiB before the change and passes at 8 MiB after; the limit is half the table, wide enough for other allocations to grow without false alarms, tight enough that the table being retained cannot pass. It says nothing about the startup peak, by design.
+
+**D2 (compression) is decided by the owner: post-2.0**, per the M4 measurement. RELEASE-SCOPE marks it done; nothing is built for the tag.

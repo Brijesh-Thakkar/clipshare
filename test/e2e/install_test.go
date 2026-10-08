@@ -225,7 +225,7 @@ func TestInstallScriptRejectsUnknownInput(t *testing.T) {
 	}
 }
 
-// BREAKING in v1.0.0: the real binary refuses -password, exits with the configuration-error status (so a supervisor does not restart-loop it) and
+// BREAKING in v2.0.0: the real binary refuses -password, exits with the configuration-error status (so a supervisor does not restart-loop it) and
 // says exactly what to use instead, without echoing what the user typed.
 func TestTheRemovedPasswordFlagIsRefusedByTheBinary(t *testing.T) {
 	if testing.Short() {

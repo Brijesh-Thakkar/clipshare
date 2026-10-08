@@ -162,5 +162,35 @@ figure of section 3 (about 10 ms per MiB end to end) was measured, and it includ
 renderings, not a real desktop; the photographs are two images). Single-threaded, one machine, sequential model (overlapping compression with sending would help slightly). The distribution of real clipboard
 sizes was not measured; if most copies are a few hundred bytes (likely), compression is irrelevant to nearly all of them. Compressed sizes include no protocol overhead.
 
-**Recommendation: not worth building for v1.0.0** (details and reasoning in `DECISIONS.md`, "M4 measurement"). It gains tens of milliseconds, only on slow links, only for the rarest large text payloads, and nothing for photographic images,
+**Recommendation: not worth building for v2.0.0** (details and reasoning in `DECISIONS.md`, "M4 measurement"). It gains tens of milliseconds, only on slow links, only for the rarest large text payloads, and nothing for photographic images,
 at the price of a new dependency (or a 3-4x worse algorithm), a new attack surface (decompression bombs, a compress-then-encrypt side channel to analyse) and a larger test matrix.
+
+## 7. Idle memory and the Argon2id derivation (2026-10-08)
+
+**Outcome: fixed.** The daemon calls `debug.FreeOSMemory()` once right after the key derivation (`cmd/clipshare/main.go`); a test pins it (`TestIdleResidentMemoryIsFarBelowTheArgon2idTable`: resident memory once listening must be under 32 MiB; it was 73 and is now 8). The 50 MB design target is about *steady-state idle* memory, which is now far inside it. **`systemctl` will still show a `MemoryPeak` of about 70 MB** (measured 68-69 MiB, below): that is the high-water mark from the few milliseconds at startup when the 64 MiB Argon2id table exists, and it cannot be lower without weakening the derivation. Read `MemoryCurrent` (or `systemctl status`'s "Memory:") for what the idle daemon uses.
+
+The cgroup figure `systemctl` reports, as a transient user service on a private Xvfb (old = the shipped build before the fix, new = with the fix; one run each, flat between 5 s and 30 s):
+
+| build | `MemoryCurrent` | `MemoryPeak` |
+|---|---|---|
+| before the fix | 67 MiB | 69 MiB |
+| after the fix | 3 MiB | 68 MiB |
+
+The first-install reading that prompted this (68 MB current, 69.9 MB peak) matches the "before" row. The sections below are the investigation, with the daemon as it was then.
+
+**Why:** on the first real systemd install `systemctl` reported 68 MB (peak 69.9 MB) for an idle daemon; the design target was under 50 MB. The suspicion: the one-time Argon2id allocation (64 MiB, `pkg/crypto`) stays with the Go runtime after startup.
+
+**Method:** `benchmarks/idle-rss.sh BINARY PORT 2 8 20 45 75` runs a binary as a plain child process against a private Xvfb (real `xclip`, empty clipboard, no peers) and reads `/proc/PID/status`. Three builds of the same commit: **A** as shipped; **B** with the Argon2id parameters cut to t=1, m=64 KiB so the derivation allocates nothing (a *measurement* build, never to be shipped); **C** as A plus `debug.FreeOSMemory()` immediately after `NewCipher` in `main.go`. Same machine as the other sections (i5-13420H, Go 1.26). One run each; the figures were flat to the MiB across all five samples, so more runs would not have changed the picture.
+
+| build | resident at 2 s | at 75 s | anonymous at 75 s | peak (VmHWM) |
+|---|---|---|---|---|
+| A: as shipped (m=64 MiB, t=3) | 73 MiB | 73 MiB | 67 MiB | 73 MiB |
+| B: derivation made trivial | 8 MiB | 8 MiB | 2 MiB | 8 MiB |
+| C: A + `debug.FreeOSMemory()` after the derivation | 9 MiB | 9 MiB | 3 MiB | 72 MiB |
+
+**Reading:**
+1. The suspicion is right. Nothing else in the idle daemon is large: 8 MiB without the derivation. The 64 MiB table is garbage right after the derivation, but the Go runtime keeps the pages (they stay resident for at least the 75 s sampled, with no sign of release), so the daemon carries them forever.
+2. One call to `debug.FreeOSMemory()` at startup returns them: 9 MiB resident, flat. It does not weaken the derivation (same Argon2id parameters, same key) and costs one forced GC at startup.
+3. **The peak is unchanged (72-73 MiB): the table must exist while the key is derived.** `systemctl`'s `MemoryPeak` is a high-water mark and will keep reading about 70 MB however the idle figure falls; only `MemoryCurrent` (and RSS) improves. If the target is on the PEAK, it cannot be met without weakening the parameters, which is ruled out.
+4. Not measured here: the cgroup figure `systemctl` shows also counts page cache and the spawned `xclip` processes, so it will be somewhat above the daemon's own RSS. Memory while an image is being transferred is a separate matter (section 4, 94-132 MiB with a 7.5 MiB PNG on the clipboard).
+5. Section 2's "peak memory" column (71-76 MiB for text) was this same table, not idle use.

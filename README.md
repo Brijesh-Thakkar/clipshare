@@ -26,11 +26,13 @@ something went wrong. A copy that is not synced is reported, never dropped in si
 
 | You see | Meaning |
 |---|---|
+| `the clipboard already held something when the daemon started; it is not synced...` (INFO) | Only copies made **after** ClipShare started are synced. Whatever was on the clipboard at that moment (possibly hours old) stays where it is; copy it again if you want it sent. |
 | `no peer is reachable yet; holding the copy...` | Your copy is waiting for another machine to appear (up to 30 s). |
 | `a copy was not delivered: no peer appeared in time` (WARN) | The held copy expired: it reached nobody. Check the other machine is running, on this network, with the same password. |
 | `a copy was not synced: it is larger than the size limit` (WARN) | Over `-max-payload-size` (default about 10 MB; a 4K screenshot can exceed it). |
 | `a copy was not synced: it is in a format ClipShare cannot carry` (INFO) | Only text and PNG images sync; the formats the application offered are listed. |
 | `a peer on this network cannot sync with this node: clock mismatch` (WARN) | Another machine's clock is more than 60 s off: enable NTP on one of them. Until then they cannot find each other. |
+| `this machine cannot announce itself to peers` (WARN) | The discovery broadcast cannot be sent (no network, or a wrong `-bcast` address), so no other machine will find this one. It repeats at most every 5 minutes while the fault lasts. |
 | `a discovery message ... failed authentication` (WARN) | Usually a different password on the other machine. |
 | `a peer rejected our copy` (WARN) | The other machine received the copy and refused it; the reason and what to do are in the line. |
 | `a message was dropped: it is larger than this node accepts` (WARN) | The sender's `-max-payload-size` is larger than this machine's. |
@@ -66,16 +68,17 @@ for the full picture and [`SECURITY.md`](SECURITY.md) to report a vulnerability.
   devices share only the password), so a short or common password can be
   guessed offline from a captured message. **Use 20+ random characters.**
 - Device clocks must agree to within about 60 seconds.
-- Only plain text is synchronised, and it is written into your clipboard as-is:
-  treat pasted content from any peer as untrusted.
+- Only plain text and PNG images are synchronised, and they are written into your
+  clipboard as-is: treat pasted content from any peer as untrusted.
 - This version is **not wire-compatible** with earlier versions.
 - Behaviour across two real machines has not yet been verified on real hardware.
 
-**The password goes in a file, never on the command line.** The `-password` flag has been **removed** (a breaking change since the original release of 2026-09-30) (a secret on the command line is visible to every
-local user via `ps` and `/proc/<pid>/cmdline`, and stays in your shell history); passing it is an error that tells you what to do. Use a file:
+**The password goes in a file, never on the command line.** The `-password` flag has been **removed** (a breaking change since the original v1.0.0 release): a secret on the
+command line is visible to every local user via `ps` and `/proc/<pid>/cmdline`, and stays in your shell history. Passing it is an error that tells you what to do. Use a file:
 
 ```bash
 umask 077
+mkdir -p ~/.config/clipshare
 head -c 24 /dev/urandom | base64 > ~/.config/clipshare/password   # same file content on every device
 chmod 600 ~/.config/clipshare/password
 ```
@@ -110,7 +113,9 @@ ClipShare refuses to start if the file is readable by group/others or not owned 
 
 ### Prerequisites (Linux)
 
-ClipShare interacts with your system's native clipboard interface. On Linux X11 systems, ensure `xclip` is installed.
+ClipShare talks to the X11 clipboard: it needs an X server (Xorg, or XWayland under a Wayland session) and `xclip`. If `DISPLAY` is not set or `xclip` is missing it
+refuses to start and says so. **Tested: Ubuntu with GNOME, Wayland session (XWayland clients), one machine.** Other desktops and compositors are untested, and there
+is no native Wayland support: an application that only uses the Wayland clipboard is not seen. Text and PNG images sync; other formats are reported in the log and skipped.
 
 #### Debian / Ubuntu
 
@@ -143,7 +148,7 @@ go build -o bin/clipshare ./cmd/clipshare
 
 ```bash
 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(git describe --tags --always --dirty) -X main.commit=$(git rev-parse --short HEAD) -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o bin/clipshare ./cmd/clipshare
-./bin/clipshare -version    # clipshare v1.0.0 (commit abc1234, built 2026-..., go1.26, protocol 3)
+./bin/clipshare -version    # clipshare v2.0.0 (commit abc1234, built 2026-..., go1.26, protocol 3)
 ```
 
 A plain `go build` works too and reports `dev` and `unknown`. `scripts/build-release.sh [VERSION [OUTDIR]]` builds the linux/amd64 and linux/arm64 tarballs (binary, `LICENSE`, `THIRD_PARTY_LICENSES`, README, changelog, systemd files) and `SHA256SUMS`; it does not tag or publish anything.
@@ -158,7 +163,7 @@ Run ClipShare on two or more devices connected to the same local network using a
 ./bin/clipshare -listen :9090 -password-file ~/.config/clipshare/password
 ```
 
-Once launched, copy text on Device A and it is decrypted and applied to Device B's clipboard. Changes are detected by polling, so the delay is up to one `-interval` (500ms by default) plus network time. `-listen` defaults to `:9090`, so it can be omitted.
+Once launched, copy text on Device A and it is decrypted and applied to Device B's clipboard. On X11 changes are detected by clipboard change events, so there is no polling delay (with `-clipboard-backend xclip`, or if events are unavailable, the delay is up to one `-interval`, 500ms by default) plus network time; large items wait a short settle delay first (`-pull-settle`). Only copies made **after** ClipShare started are synced. `-listen` defaults to `:9090`, so it can be omitted.
 
 ---
 
@@ -167,7 +172,7 @@ Once launched, copy text on Device A and it is decrypted and applied to Device B
 ClipShare ships a **user** service, not a system one: clipboard access goes through
 `xclip`, which needs your logged-in graphical session (`DISPLAY`, `XAUTHORITY`). A
 system-wide service has none of that and could not reach the clipboard. The service
-starts with your graphical session and stops when it ends. Requires systemd 250 or newer.
+starts with your graphical session and stops when it ends. It needs systemd 250 or newer (the first release with `LoadCredential=` in user units, per systemd's documentation; tested only on systemd 259).
 
 ### Install
 
@@ -204,8 +209,8 @@ journalctl --user -u clipshare -f             # live log
 journalctl --user -u clipshare -p warning     # only warnings and errors
 ```
 
-At the default `info` level the log is quiet (rejected messages, send failures, start and
-stop). For per-message detail set `log_level: debug` in the config file. Logs record
+At the default `info` level the log is quiet: start and stop, and the lines described in
+"What ClipShare tells you" (copies that were not synced, rejected messages, send failures). For per-message detail set `log_level: debug` in the config file. Logs record
 sizes, peer addresses and reasons, never clipboard contents or the password.
 
 ### Uninstall
@@ -245,6 +250,10 @@ instead of "started". Outside systemd the daemon behaves exactly as before.
   unreadable password file (systemd status 243). It stays `failed`; read the reason with
   `journalctl --user -u clipshare -e`.
 
+### Memory
+
+An idle daemon uses roughly 10 MiB (`systemctl --user status clipshare` shows it as "Memory:"; `MemoryCurrent`). While it derives the key at startup it briefly needs a 64 MiB Argon2id table, and then returns it to the system, so **`systemctl show -p MemoryPeak clipshare` will still read about 70 MB**: that is the startup high-water mark, not what the service keeps. Lowering it would mean weakening the key derivation, which ClipShare does not do. Memory grows while a large image is being transferred (see `docs/MEASUREMENTS.md`).
+
 ### Hardening, and what is actually enforced
 
 The unit sets `NoNewPrivileges`, `MemoryDenyWriteExecute`, `RestrictAddressFamilies`,
@@ -254,10 +263,13 @@ disables core dumps. Honest caveats, all verified by `deployments/systemd/system
 
 - The first group is enforced through the kernel (seccomp / no-new-privileges) and works
   everywhere. Clipboard sync was tested in both directions with all of it on.
-- `ProtectSystem`, `ProtectHome` and similar need a mount namespace. A *user* service
-  manager can only create one where unprivileged user namespaces are allowed. Where they
-  are restricted (for example Ubuntu 24.04 and later, via AppArmor) systemd **accepts
-  these settings and silently ignores them**. The test detects this and says so.
+- `ProtectSystem`, `ProtectHome`, `ProtectProc`, `ProcSubset`, `ProtectHostname`,
+  `ProtectKernelTunables` and `ProtectControlGroups` need a mount or UTS namespace. A *user*
+  service manager can only create one where unprivileged user namespaces are allowed. Where
+  they are restricted (for example Ubuntu 24.04 and later, via AppArmor) systemd **accepts
+  these settings and silently ignores them**; on a real install it logs, for example,
+  `ProtectHostname=yes is configured, but UTS namespace setup is prohibited ... ignoring`.
+  That line is expected on such systems, not a fault. The test detects this and says so.
 - `ProtectKernelModules`, `ProtectKernelLogs`, `ProtectClock` and a capability bounding set
   are intentionally absent: a user manager cannot apply them (the service would fail with
   status 218), and an unprivileged process has no such capabilities anyway.
@@ -279,8 +291,12 @@ The parts that need a real login session cannot be automated safely. After insta
 3. **Logout/login persistence:** confirm `systemctl --user is-enabled clipshare` says
    `enabled`, log out and back in, then check `is-active` says `active` without you doing
    anything. The service is tied to the graphical session, so it is expected to stop when you
-   log out, even with lingering enabled.
-4. **Reboot:** the same check after a reboot and login.
+   log out, even with lingering enabled. (Verified once, on GNOME on Ubuntu, with
+   `Linger=yes`: the user manager survived the logout, the service still stopped and then
+   started again with a new `InvocationID` after login. A system with `Linger=no` has not been
+   tried.)
+4. **Reboot:** the same check after a reboot and login. (Verified once, same machine: active
+   after the reboot with a new `InvocationID` and no `ERROR` lines in that boot's journal.)
 5. **Journal sanity:** `journalctl --user -u clipshare -n 30` shows lines such as
    `level=INFO msg="clipshare listening on ..."` with the identifier `clipshare`; the
    `-p warning` filter is empty during normal operation. Copy a distinctive string, wait a
@@ -321,7 +337,7 @@ authoritative flag list.
 | `-listen` | `listen_addr` | `:9090` | TCP address to receive clipboard items on (`host:port`, port 1-65535) |
 | `-bcast` | `bcast_addr` | `255.255.255.255:9999` | UDP broadcast destination for discovery (IPv4 `ip:port`; use your subnet's broadcast address, e.g. `192.168.1.255:9999`, if the limited broadcast is blocked) |
 | `-bcast-listen` | `bcast_listen` | `:9999` | UDP address to listen on for discovery beacons (all peers must use the same port) |
-| `-interval` | `poll_interval` | `500ms` | How often the local clipboard is checked (50ms to 1h) |
+| `-interval` | `poll_interval` | `500ms` | How often the local clipboard is checked when polling (50ms to 1h). Only used with `-clipboard-backend xclip` or when change events are unavailable |
 | `-max-payload-size` | `max_payload_size` | `10481664` | Largest clipboard item, in bytes, that is sent or accepted (1 to 10481664: the wire format's 10 MiB frame limit less headroom) |
 | `-log-level` | `log_level` | `info` | `debug`, `info`, `warn` or `error` |
 | `-clipboard-backend` | `clipboard_backend` | `auto` | How clipboard changes are detected: `auto` uses X11 change events when available (no polling, and copying identical content again is noticed) and falls back to polling; `xclip` always polls every `-interval` |
@@ -377,7 +393,8 @@ go test -v -race ./...
 
 The end-to-end suite needs `Xvfb` and `xclip`, and `python3` with PyGObject (GTK 3) for the tests that use a real toolkit
 application (`apt install xclip xvfb python3-gi gir1.2-gtk-3.0`). Without them those tests skip; set `CLIPSHARE_REQUIRE_X11=1` and
-`CLIPSHARE_REQUIRE_GTK=1` to make a missing tool a failure instead (CI does). Opt-in measurements: `CLIPSHARE_MEASURE=1 go test ./test/e2e
+`CLIPSHARE_REQUIRE_GTK=1` to make a missing tool a failure instead (CI does). The test that runs the daemon with no network at all needs `bubblewrap`
+with working user namespaces (`CLIPSHARE_REQUIRE_BWRAP=1` makes its absence a failure); **CI does not install it, so that test is skipped there** and is only run locally. Opt-in measurements: `CLIPSHARE_MEASURE=1 go test ./test/e2e
 -run Measure -v` (see `docs/MEASUREMENTS.md`). What is and is not tested against real desktop applications: `docs/REAL_APPS.md`.
 
 ### Network-namespace test (needs root)
@@ -389,10 +406,15 @@ discovery and delivery in both directions. It needs root and never touches your
 real interfaces; everything is removed on exit.
 
 ```bash
-CGO_ENABLED=0 go build -o bin/clipshare ./cmd/clipshare   # as your own user
-sudo ./scripts/netns-test.sh                               # add --negative-control to prove it can fail
-sudo ./scripts/netns-test.sh cleanup                       # only after a killed run
+CGO_ENABLED=0 go build -o bin/clipshare ./cmd/clipshare                # as your own user
+CGO_ENABLED=0 go build -o bin/xprobe ./internal/xtest/cmd/xprobe       # checks the two X servers are really separate
+sudo env "PATH=$PATH" NETNS_REQUIRE_X11=1 ./scripts/netns-test.sh --negative-control
+sudo ./scripts/netns-test.sh cleanup                                   # only after a killed run
 ```
+
+Scenarios 3-4 (images through real `xclip` on a private Xvfb per namespace) need `xclip` and `Xvfb`; without them they are skipped unless
+`NETNS_REQUIRE_X11=1` is set, which turns a missing tool into a failure (CI sets it). `--negative-control` builds the pre-fix code from git history
+(needs `git` and the Go toolchain, which is why `PATH` is passed through `sudo`) to prove the harness can fail. CI runs this job on every push and pull request.
 
 This is **not** a substitute for testing on two real machines (it cannot cover
 Wi-Fi isolation, routers, firewalls or NAT). For that use `scripts/lan-test.sh`, which covers text, images and
@@ -405,7 +427,7 @@ can be checked on one host with `./scripts/lan-test-selfcheck.sh`.
 manager against a private Xvfb display (your real clipboard is never touched) and checks
 sync in both directions, the sandbox, secret handling, journal output, restart behaviour and
 cleanup. It needs `Xvfb`, `xclip` and `bubblewrap` (optional), and uses loopback ports
-29090 and 29999. It is not run in CI.
+29090 and 29999. It is not run in CI. It never touches an installed `clipshare.service`.
 
 ### Fuzzing
 
@@ -430,9 +452,11 @@ clipshare/
 │   └── workflows/
 │       └── go.yml             # GitHub Actions CI pipeline
 ├── cmd/
-│   └── clipshare/             # Daemon entry point (main.go)
+│   └── clipshare/             # Daemon entry point (main.go) and its tests
+├── benchmarks/                 # idle-cost.sh, idle-rss.sh, compression measurement
 ├── deployments/systemd/        # user service unit, install.sh, systemd-test.sh
-├── docs/                       # DECISIONS.md (engineering log), THREAT_MODEL.md
+├── docs/                       # DECISIONS.md (engineering log), STATUS.md, RELEASE-SCOPE.md, THREAT_MODEL.md, WIRE.md, MEASUREMENTS.md, REAL_APPS.md
+├── internal/xtest/             # test-only X11 clients (selection owner, INCR, probe)
 ├── pkg/
 │   ├── clipboard/             # clipboard interface, formats, image validation
 │   │   └── x11/               # X11 backend: xclip for data, XFixes events (jezek/xgb) for changes
@@ -445,8 +469,8 @@ clipshare/
 │   ├── secret/                 # loads the password from a protected file or stdin
 │   ├── sync/                   # engine (dedupe, conflict resolution), dispatcher, debounced-pull snapshots and puller
 │   └── transport/              # TCP client/server with connection limits
-├── scripts/                    # lan-test.sh: two-machine smoke test
-├── SECURITY.md
+├── scripts/                    # lan-test.sh (two machines), netns-test.sh, build-release.sh, gen-third-party.sh
+├── CHANGELOG.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, SECURITY.md, THIRD_PARTY_LICENSES
 └── test/
     └── e2e/                    # Multi-node tests and a real-daemon hostile-input test
 ```

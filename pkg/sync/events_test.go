@@ -80,16 +80,40 @@ func start(t *testing.T, e *Engine) (received <-chan clipboard.Item, stop func()
 	}
 }
 
-// THE PAPERCUT. Copying identical content a second time is a new copy in event mode.
-func TestEventModeSendsAnIdenticalReCopy(t *testing.T) {
+// What the clipboard held when the daemon started is not a copy: event mode reports nothing for it, and still reports the next copy
+// even when it is identical to it (the user copied the same text again).
+func TestEventModeDoesNotReportWhatTheClipboardHeldAtStartup(t *testing.T) {
 	board := newNotifyClipboard()
-	_ = board.Write(context.Background(), text("same text"))
+	_ = board.Write(context.Background(), text("copied this morning"))
 	e, clk := eventEngine(board)
 	rec, stop := start(t, e)
 	defer stop()
+	awaitStarted(t, e)
 
-	// The content present at start is reported once.
-	if got := mustReceive(t, rec, "initial content"); string(got.Data) != "same text" {
+	clk.Advance(3 * time.Second)
+	board.fire(t, "re-copy") // accepted only after the watcher finished starting; handled before the next event is accepted
+	got := mustReceive(t, rec, "the same text copied again after startup")
+	if string(got.Data) != "copied this morning" {
+		t.Fatalf("got %q", got.Data)
+	}
+	select {
+	case extra := <-rec:
+		t.Fatalf("a second report: %q (the startup content was reported too)", extra.Data)
+	default:
+	}
+}
+
+// THE PAPERCUT. Copying identical content a second time is a new copy in event mode.
+func TestEventModeSendsAnIdenticalReCopy(t *testing.T) {
+	board := newNotifyClipboard()
+	e, clk := eventEngine(board)
+	rec, stop := start(t, e)
+	defer stop()
+	awaitStarted(t, e)
+
+	_ = board.Write(context.Background(), text("same text"))
+	board.fire(t, "copy-1")
+	if got := mustReceive(t, rec, "first copy"); string(got.Data) != "same text" {
 		t.Fatalf("got %q", got.Data)
 	}
 
@@ -216,6 +240,7 @@ func TestFallsBackToPollingWhenTheEventStreamCloses(t *testing.T) {
 
 	close(board.events) // the X server went away
 
+	awaitStarted(t, e)
 	_ = board.Write(context.Background(), text("seen by polling"))
 	ticks.tick(t) // returns only once the (now polling) watcher took the tick
 	if got := mustReceive(t, rec, "polled delivery"); string(got.Data) != "seen by polling" {
@@ -232,6 +257,7 @@ func TestPollsWhenEventsCannotBeStarted(t *testing.T) {
 	rec, stop := start(t, e)
 	defer stop()
 
+	awaitStarted(t, e)
 	_ = board.Write(context.Background(), text("polled"))
 	ticks.tick(t)
 	mustReceive(t, rec, "polled delivery")
@@ -246,6 +272,7 @@ func TestEventsCanBeDisabled(t *testing.T) {
 	rec, stop := start(t, e)
 	defer stop()
 
+	awaitStarted(t, e)
 	_ = board.Write(context.Background(), text("polling by choice"))
 	ticks.tick(t)
 	mustReceive(t, rec, "polled delivery")

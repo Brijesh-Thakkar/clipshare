@@ -117,10 +117,10 @@ version is reported to the operator from an authenticated beacon, so the report 
 - The password was chosen with high entropy and distributed out of band.
 - System clocks are within ~60 s of each other.
 - `crypto/rand` is healthy (nonce uniqueness depends on it).
-- All peers run the same protocol version (v2); v1 peers cannot interoperate.
+- All peers run the same wire protocol version (3); peers of earlier versions cannot interoperate.
 
 ## 7. Future work that would change this model
 
 Noise_XX with per-device static keys and human-verified pairing would remove
 items 1–3 (per-device identity, revocation, forward secrecy) and the shared
-password brute-force surface. It is explicitly out of scope for v1.
+password brute-force surface. It is explicitly out of scope for v2.0.0.

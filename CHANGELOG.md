@@ -3,10 +3,9 @@
 All notable changes to ClipShare. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 > **About the version number.** A tag `v1.0.0` ("Initial stable release", 2026-09-30) was published before any of the work below: it is the original, unhardened code. Everything in this release is
-> incompatible with it (different wire protocol, different command-line flags, different security model), so it cannot reuse that number without rewriting a published tag, and under semantic versioning
-> it is a new major version. **The number of this release is the owner's decision and is not made here** (`docs/RELEASE-SCOPE.md`, D3). Until it is, this section is called "Unreleased".
+> incompatible with it (different wire protocol, different command-line flags, different security model), so it is a new major version: **2.0.0**. The old tag is left as it is; do not use it.
 
-## [Unreleased]: the first hardened release
+## [2.0.0] - unreleased: the first hardened release (date to be set when the tag is made)
 
 **Gate A has NOT been passed.** `scripts/lan-test.sh`, the test on two real machines, has never been run on real hardware (there has been no second machine). Everything below was verified on one machine, in network
 namespaces on one kernel, with fake peers, or on loopback. See "What has only been verified on one machine".
@@ -21,6 +20,8 @@ window or tray icon: its log is the only way it talks to you. Out of scope for t
 - **Sync** of text and PNG images between machines on one broadcast domain; automatic peer discovery by authenticated UDP broadcast; items up to `max-payload-size` (default about 10 MB).
 - **Security:** Argon2id key derivation and AES-256-GCM with every header bit authenticated, replay protection, authenticated discovery, per-IP and global connection limits, validated images (PNG signature and dimensions, never decoded). Threat model and its explicit non-protections: `docs/THREAT_MODEL.md`.
 - **Change detection by X11 events** (XFixes) with polling as a fallback; re-copying identical content is noticed; the idle cost is about 1 ms of CPU per second.
+- **Only copies made after the daemon started are synced.** What the clipboard held at startup (possibly hours old, possibly a password) is noted in the log and left alone; copy it again to send it.
+- **Small idle footprint:** about 10 MiB resident when idle. The 64 MiB Argon2id table needed while the key is derived at startup is returned to the system straight away, so `systemctl`'s `MemoryPeak` still reads about 70 MB while `MemoryCurrent` is a few MiB (`docs/MEASUREMENTS.md` section 7).
 - **Large items are announced and fetched** ("debounced pull": an item of 256 KiB or more is announced and sent only when the receiver asks, after a short settle delay, so a burst of copies transfers once). This is not lazy transfer: nothing waits for you to paste.
 - **Newest copy wins** when two machines copy at the same time (copy times are wall clocks, so clocks must agree within 60 s).
 - **Acknowledgements:** the receiver tells the sender when it refused a copy (clock mismatch, size limit, ...); a copy refused three times is dropped with one warning.
@@ -46,13 +47,13 @@ window or tray icon: its log is the only way it talks to you. Out of scope for t
 - Only plain text and PNG sync. HTML/rich text, file lists and images offered only as BMP/JPEG/TIFF are not carried (the log says so). GTK rewrites CR and CRLF to LF in the text it serves.
 - Supported and tested: Ubuntu with GNOME (Wayland session, XWayland clients). Other desktops and compositors are untested. There is no native Wayland backend.
 - No compression (measured and declined: `docs/MEASUREMENTS.md` section 6). Nothing is encrypted at rest; the daemon keeps the password in memory.
-- Mount-namespace sandbox directives in the unit (`ProtectSystem`, `ProtectHome`, ...) are accepted but **silently ignored** by user managers on systems that restrict unprivileged user namespaces (Ubuntu with AppArmor, as tested); seccomp and no-new-privileges are verified to be enforced.
+- Mount-namespace sandbox directives in the unit (`ProtectSystem`, `ProtectHome`, `ProtectHostname`, ...) are accepted but **silently ignored** by user managers on systems that restrict unprivileged user namespaces (Ubuntu with AppArmor, as tested); seccomp and no-new-privileges are verified to be enforced.
 
 ### What has only been verified on one machine
 
 - **Two real machines (Gate A): not done.** Discovery by broadcast across a real router or access point, Wi-Fi client isolation, firewalls, NAT, real latency and loss, and the acknowledgement path between two real hosts are unverified.
 - Network namespaces (`scripts/netns-test.sh`, scenarios 1 to 4 and the negative control) passed on the owner's machine on 2026-10-04 on real root namespaces: two network stacks and two X servers on one kernel. That run predates the acks, the silent-failure work and the retry cap.
-- The systemd unit was run under the real user manager of one Ubuntu machine, with a private X server; logout/login and reboot persistence were **not** tested.
+- The systemd unit was run under the real user manager of one Ubuntu machine (GNOME), with a private X server; logout/login and reboot persistence were tested once there, with `Linger=yes` set (the service is bound to the graphical session and restarts with it). A system with `Linger=no`, and any other desktop, are untested.
 - Real applications: GTK 3 (through PyGObject) and hand-written X11 clients (INCR, stalled owners, clipboard managers). **Not tested:** Qt applications, Firefox, Chromium, LibreOffice, a real clipboard-manager daemon, any Wayland-native application. Manual checklist: `docs/REAL_APPS.md`.
 - Performance numbers (`docs/MEASUREMENTS.md`) are from one machine on loopback; wire throughput in the compression analysis is assumed, not measured.
 - CI runs the whole suite under the race detector on GitHub's runners; the network-namespace job runs there too.

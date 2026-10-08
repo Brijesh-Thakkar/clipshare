@@ -1590,6 +1590,12 @@ that runs the REAL daemon in a network namespace with no usable network (`bwrap 
 "network is unreachable": exactly one WARN across several beacon intervals. Mutants (compiled, each failed): the write error ignored; the throttle disabled. A finding on the way: in a namespace with a down loopback, a socket
 bound to 127.0.0.1 can still "send" a broadcast (via lo), so the test binds `:port` like the production default.
 
+## 2026-10-08 — SECURITY.md: private vulnerability reporting is on
+
+The owner enabled GitHub private vulnerability reporting. The "not confirmed to be enabled yet" sentence, the public-issue fallback paragraph and the maintainer TODO are deleted from `SECURITY.md`, which now
+sends reporters to the Security tab's "Report a vulnerability" flow (direct link to the advisory form) and describes the supported versions as "the latest release and current main". I could not verify the setting from here;
+before the tag, submit one test report from another account to confirm the flow works (RELEASE-SCOPE item 2).
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

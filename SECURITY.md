@@ -2,27 +2,15 @@
 
 ## Supported versions
 
-ClipShare is pre-1.0. Only the latest commit on `main` is supported.
+Only the latest release and the current `main` are supported. Security fixes land on `main` and in the next release.
 
 ## Reporting a vulnerability
 
 **Please do not post vulnerability details in a public issue, pull request or discussion.**
 
-The preferred channel is GitHub private vulnerability reporting: on the repository
-page, open the **Security** tab and choose **Report a vulnerability**, if that button
-is shown. **This feature is not confirmed to be enabled yet.** If you do not see the
-button, use the fallback below instead.
-
-**Fallback (works today):** open a public issue titled `Security contact request` that
-contains **no technical details at all** (just that you have a security report). The
-maintainer will reply there to arrange a private channel, and you can then send the
-details privately.
-
-<!-- MAINTAINER TODO: once private vulnerability reporting is enabled in the repo settings
-     (Settings -> Code security -> Private vulnerability reporting), delete the
-     "not confirmed to be enabled yet" sentence and the Fallback paragraph above, and
-     optionally link https://github.com/Brijesh-Thakkar/clipshare/security/advisories/new
-     directly. Tracked in docs/DECISIONS.md ("Owner action items"). -->
+Use GitHub's private vulnerability reporting: on the repository page open the **Security** tab and choose **Report a vulnerability**
+(direct link: <https://github.com/Brijesh-Thakkar/clipshare/security/advisories/new>). The report is visible only to you and the
+maintainer, and the fix can be prepared and disclosed through the same advisory.
 
 Please include in the private report:
 

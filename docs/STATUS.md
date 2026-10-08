@@ -135,7 +135,7 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 19. Release/handoff hygiene: `pkg/ipc` and `pkg/storage` are empty untracked dirs.
 
 **Owner action items (not code)**
-- Enable **private vulnerability reporting** on the GitHub repo, then edit `SECURITY.md` per its TODO comment.
+- ~~Enable **private vulnerability reporting** on the GitHub repo, then edit `SECURITY.md` per its TODO comment.~~ Done 2026-10-08 (owner enabled it; `SECURITY.md` points at the advisory flow).
 - Run **GATE A** (below). Review, merge and push the stacked branches (nothing is pushed).
 
 ## 4. Everything still unverified

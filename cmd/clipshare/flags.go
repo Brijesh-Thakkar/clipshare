@@ -46,11 +46,11 @@ func parseOptions(args []string, usageOut io.Writer) (*options, error) {
 
 	showVersion := fs.Bool("version", false, "print the version, commit, build date and wire protocol, then exit")
 
-	// -password was removed in v1.0.0 (BREAKING). It stays defined only so that someone still passing it gets an exact
+	// -password was removed (BREAKING, see CHANGELOG.md). It stays defined only so that someone still passing it gets an exact
 	// instruction instead of "flag provided but not defined". It is a boolean flag so that a following secret is never taken as
 	// its value, and Set never fails, so the flag package never echoes the secret back in an "invalid value" message.
 	var removed removedPasswordFlag
-	fs.Var(&removed, "password", "REMOVED in v1.0.0; use -password-file")
+	fs.Var(&removed, "password", "REMOVED (breaking); use -password-file")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -95,7 +95,7 @@ var errHelp = flag.ErrHelp
 func isHelp(err error) bool { return errors.Is(err, errHelp) }
 
 // errPasswordFlagRemoved is the whole answer to anyone still passing -password: what happened, why, and exactly what to do.
-var errPasswordFlagRemoved = errors.New("the -password flag was removed in v1.0.0, because a secret on the command line is visible to every " +
+var errPasswordFlagRemoved = errors.New("the -password flag has been removed, because a secret on the command line is visible to every " +
 	"local user (ps, /proc/<pid>/cmdline) and is saved in the shell history. Put the password in a file only you can read and pass its path: " +
 	"`umask 077; printf '%s\\n' 'YOUR-PASSWORD' > ~/.config/clipshare/password` (or chmod 600 the file), then run `clipshare -password-file ~/.config/clipshare/password`; " +
 	"or read it from stdin with `clipshare -password-file -`. Every machine must use the same password")

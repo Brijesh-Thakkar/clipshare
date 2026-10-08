@@ -8,7 +8,7 @@ import (
 )
 
 // resolvePassword loads the pre-shared password from the file named by -password-file ("-" reads stdin). It is the only way to supply it:
-// the -password flag was removed in v1.0.0 because a secret on the command line is visible to every local user.
+// the -password flag was removed (see CHANGELOG.md) because a secret on the command line is visible to every local user.
 func resolvePassword(filePath string, loader secret.Loader) (string, error) {
 	if filePath == "" {
 		return "", errors.New("a password is required: use -password-file <path> (a file only you can read), or -password-file - to read it from stdin")

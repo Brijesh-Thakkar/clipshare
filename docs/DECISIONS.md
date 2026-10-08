@@ -1581,6 +1581,15 @@ which runs a binary built from the commit before the discovery fix; that binary 
 **Evidence.** Mutants (compiled, failed a named test): removal check disabled fails the unit and daemon tests; making the flag a value flag fails the "bare `-password`" case (added after
 that mutant survived the first set of cases).
 
+## 2026-10-08 — v1.0.0 prep: a daemon that cannot send its beacon now says so (closes RELEASE-SCOPE B1)
+
+`sendBeacon` returned silently on a failed address resolution or a failed write, so a daemon with a wrong `-bcast` or no network ran and synced with nobody. It now reports through a callback
+(`Registry.SetOnSendError`, the same pattern as the M3.6 warnings) and the daemon logs a WARN per distinct error text per 5 minutes (the fault repeats every 3 s): "this machine cannot announce itself to peers",
+with the broadcast address, the OS error and what to check. Proven at three levels: a unit test (unresolvable destination, a failing write, and a successful send that reports nothing), and a daemon-level test
+that runs the REAL daemon in a network namespace with no usable network (`bwrap --unshare-net`; skipped where bubblewrap cannot create one, `CLIPSHARE_REQUIRE_BWRAP=1` makes that a failure), where the kernel itself answers
+"network is unreachable": exactly one WARN across several beacon intervals. Mutants (compiled, each failed): the write error ignored; the throttle disabled. A finding on the way: in a namespace with a down loopback, a socket
+bound to 127.0.0.1 can still "send" a broadcast (via lo), so the test binds `:port` like the production default.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

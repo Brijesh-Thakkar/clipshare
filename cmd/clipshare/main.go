@@ -199,6 +199,7 @@ func main() {
 	registry.SetOnNewPeer(func(discovery.Peer) { dispatcher.PeerAppeared() })
 	registry.SetOnIncompatible(newIncompatibleBeaconLogger(time.Minute))
 	registry.SetOnUnusable(newUnusableBeaconLogger(5 * time.Minute))
+	registry.SetOnSendError(newBeaconSendErrorLogger(5 * time.Minute))
 	go dispatcher.Run(ctx)
 
 	if err := registry.Start(ctx); err != nil {

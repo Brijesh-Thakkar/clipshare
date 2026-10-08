@@ -57,7 +57,7 @@ Two decisions that must be made before the tag because they cannot be undone aft
 
 | # | Decision | Recommendation |
 |---|---|---|
-| D1 | The deprecated `-password` flag (secret visible in `ps` and shell history) | Remove it for 1.0: the cheapest moment to delete an insecure flag is before anyone depends on it. Config validation already refuses a password in YAML |
+| D1 | The deprecated `-password` flag (secret visible in `ps` and shell history) | **DECIDED AND DONE**: removed. Passing it is an error that says what to use. Config validation already refuses a password in YAML |
 | D2 | Compression: build it for 1.0 or declare it v1.x | See the M4 measurement in `MEASUREMENTS.md` section 6 and `DECISIONS.md`; the default if undecided is **post-v1** |
 
 ## 4. Deferred findings: which ones block the tag
@@ -66,7 +66,7 @@ Reviewed against `DECISIONS.md` ("Deferred findings") and `STATUS.md` section 3.
 
 **Blocking**
 
-- **B1: beacon send failures are silent** (`sendBeacon` returns on resolve/send errors with no log). A daemon whose broadcast address is wrong, or
+- ~~**B1: beacon send failures are silent**~~ **FIXED** (v1 prep: a throttled WARN with the broadcast address and the OS error, proven with the real daemon in a network-less namespace; see `DECISIONS.md`). Original finding: **beacon send failures are silent** (`sendBeacon` returns on resolve/send errors with no log). A daemon whose broadcast address is wrong, or
   whose network was down at start, runs and syncs with nobody and says nothing. This is exactly the class the owner ruled a bug in M3.6 ("silent failures are bugs") and
   it is the first thing a new user will hit. Fix: log a throttled WARN with the error and the address (small, testable at daemon level). *Why it blocks:* a v1
   whose first-run failure mode is silence contradicts its own stated principle.
@@ -74,7 +74,7 @@ Reviewed against `DECISIONS.md` ("Deferred findings") and `STATUS.md` section 3.
 
 **Block only if the owner does not accept the stated alternative**
 
-- **-password flag (D1)**: remove, or keep deprecated forever; either is fine, "decide later" is not.
+- ~~**-password flag (D1)**~~ **DONE**: removed (BREAKING), see `DECISIONS.md`.
 - **Logout/login persistence (item 10)**: the systemd integration is in scope, and "starts at login and survives logout/login" is its main promise. Verify it; or say in the README that it is unverified.
 - **Mount-namespace sandbox directives silently ignored on this class of system**: not a code bug; blocks only through README accuracy (item 3): the README must not claim them enforced everywhere.
 

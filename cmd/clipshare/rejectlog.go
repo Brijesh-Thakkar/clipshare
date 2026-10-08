@@ -185,3 +185,31 @@ func logSkippedCopy(maxPayload int64) func(syncengine.Skip) {
 		}
 	}
 }
+
+// newBeaconSendErrorLogger returns the discovery callback for a beacon that could not be sent. The fault repeats every 3 seconds while it lasts, so one WARN per
+// distinct error text per interval; the line says what it means for the user (this machine is invisible to peers) and what to check.
+func newBeaconSendErrorLogger(interval time.Duration) func(dest string, err error) {
+	var (
+		mu   sync.Mutex
+		last = map[string]time.Time{}
+	)
+
+	return func(dest string, err error) {
+		mu.Lock()
+		now := time.Now()
+		key := err.Error()
+		if t, ok := last[key]; ok && now.Sub(t) < interval {
+			mu.Unlock()
+			return
+		}
+		if len(last) >= 16 { // bounded: forget everything rather than grow
+			last = map[string]time.Time{}
+		}
+		last[key] = now
+		mu.Unlock()
+
+		slog.Warn("this machine cannot announce itself to peers: other machines will not find it",
+			"broadcast", dest, "err", err,
+			"check", "is the network up? is -bcast a valid broadcast address for this network (for example your subnet's x.y.z.255:9999)?")
+	}
+}

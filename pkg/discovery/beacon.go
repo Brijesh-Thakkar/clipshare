@@ -131,6 +131,10 @@ type Registry struct {
 	// password). Without it these beacons vanished silently and two machines simply never found each other.
 	onUnusable func(host string, kind UnusableKind, detail string)
 
+	// onSendError, if set, is called when this node's own beacon cannot be sent (the destination does not resolve, the network is
+	// unreachable ...). A node that cannot announce itself is invisible to every peer; without this it said nothing at all.
+	onSendError func(dest string, err error)
+
 	mu    sync.RWMutex
 	conn  *net.UDPConn
 	peers map[string]Peer
@@ -191,6 +195,12 @@ const (
 // SetOnUnusable registers the callback for UnusableKind reports. Call before Start.
 func (r *Registry) SetOnUnusable(f func(host string, kind UnusableKind, detail string)) {
 	r.onUnusable = f
+}
+
+// SetOnSendError registers the callback for beacons that could not be sent. It runs on the beaconing goroutine every interval
+// while the fault lasts, so the caller throttles. Call before Start.
+func (r *Registry) SetOnSendError(f func(dest string, err error)) {
+	r.onSendError = f
 }
 
 // SetLegacyAuthenticator lets the registry authenticate beacons from the previous protocol
@@ -317,6 +327,7 @@ func (r *Registry) sendBeacon(ctx context.Context) {
 
 	destination, err := net.ResolveUDPAddr("udp4", r.broadcastAddr)
 	if err != nil {
+		r.reportSendError(r.broadcastAddr, err)
 		return
 	}
 
@@ -328,7 +339,15 @@ func (r *Registry) sendBeacon(ctx context.Context) {
 		return
 	}
 
-	_, _ = conn.WriteToUDP(data, destination)
+	if _, err := conn.WriteToUDP(data, destination); err != nil {
+		r.reportSendError(r.broadcastAddr, err)
+	}
+}
+
+func (r *Registry) reportSendError(dest string, err error) {
+	if r.onSendError != nil {
+		r.onSendError(dest, err)
+	}
 }
 
 func (r *Registry) listenLoop(ctx context.Context) {

@@ -105,3 +105,62 @@ Absolute numbers are a few ms of CPU per second either way: this is about batter
 - Sections 3-4 use incompressible noise images and `xclip` as the producer; a browser or toolkit application serves large
   images differently (INCR chunking, slower owners) and was not part of these timings.
 - The events path needs the XFixes extension; if unavailable the daemon polls (and logs it).
+
+## 6. Would compression pay? (M4 measurement, 2026-10-08)
+
+**This is a measurement, not an implementation.** Nothing in the daemon compresses. Question: for realistic clipboard payloads, does the wire time saved
+exceed the CPU time spent compressing and decompressing?
+
+**Method.** `benchmarks/compress/prepare.sh DIR` builds the payloads from files on a normal Linux desktop (licences and copyright notices for prose, the Go standard library
+for source code, installed HTML and JSON documentation, real photographs converted to PNG, a system wallpaper for flat-colour art, and two GTK windows rendered on a private
+Xvfb as UI screenshots, including a 2560x1440 code editor). `go run ./benchmarks/compress DIR` measures `compress/flate` (the standard library: no new dependency) at levels 1, 6 and 9;
+`benchmarks/compress/zstd.sh DIR` measures zstd 1.5.7 with its own in-process benchmark mode for levels 1, 3 and 9 (zstd is NOT a dependency and would need one; it is here to show what a
+better algorithm could do). Times are medians of at least 7 runs (at least 300 ms), on the machine of section 3 (i5-13420H, powersave governor), single thread. Full tables, every payload and
+every level: `docs/measurements/compression-2026-10-08-flate.md` and `-zstd.md`.
+
+**Net gain** = (bytes saved / link throughput) - (compress + decompress CPU time), sequential (no overlap of compressing with sending, which is how the daemon would work: it seals one message).
+Positive means compressing makes the transfer finish sooner. The link speeds are ASSUMPTIONS about networks (100, 300 and 1000 Mbit/s of payload throughput), not measurements: only the loopback
+figure of section 3 (about 10 ms per MiB end to end) was measured, and it includes the xclip read and write, so it is a bound on the non-wire cost, not a wire speed.
+
+| payload | bytes | flate-1: ratio, compress+decompress CPU | flate-1 net gain at 100 Mbit/s / 300 Mbit/s / 1 Gbit/s | zstd-3: ratio, CPU | zstd-3 net gain at 100 Mbit/s / 300 Mbit/s / 1 Gbit/s |
+|---|---|---|---|---|---|
+| text-1KiB.txt | 1024 | 0.515, 0.12 ms | -0.1 ms / -0.1 ms / -0.1 ms | 0.536, 0.01 ms | +0.0 ms / +0.0 ms / -0.0 ms |
+| text-64KiB.txt | 65536 | 0.307, 0.82 ms | +2.8 ms / +0.4 ms / -0.5 ms | 0.262, 0.22 ms | +3.6 ms / +1.1 ms / +0.2 ms |
+| text-1MiB.txt | 1048576 | 0.242, 9.40 ms | +54.2 ms / +11.8 ms / -3.0 ms | 0.142, 2.51 ms | +69.4 ms / +21.5 ms / +4.7 ms |
+| code-8KiB.go | 8192 | 0.407, 0.21 ms | +0.2 ms / -0.1 ms / -0.2 ms | 0.388, 0.04 ms | +0.4 ms / +0.1 ms / -0.0 ms |
+| code-64KiB.go | 65536 | 0.350, 0.96 ms | +2.4 ms / +0.2 ms / -0.6 ms | 0.306, 0.27 ms | +3.4 ms / +0.9 ms / +0.1 ms |
+| code-1MiB.go | 1048576 | 0.320, 11.80 ms | +45.3 ms / +7.2 ms / -6.1 ms | 0.257, 4.29 ms | +58.1 ms / +16.5 ms / +2.0 ms |
+| html-64KiB.html | 65536 | 0.320, 0.87 ms | +2.7 ms / +0.3 ms / -0.5 ms | 0.282, 0.23 ms | +3.5 ms / +1.0 ms / +0.1 ms |
+| html-1MiB.html | 1048576 | 0.116, 4.70 ms | +69.4 ms / +20.0 ms / +2.7 ms | 0.034, 0.87 ms | +80.2 ms / +26.1 ms / +7.2 ms |
+| json-64KiB.json | 65536 | 0.142, 0.47 ms | +4.0 ms / +1.0 ms / -0.0 ms | 0.132, 0.09 ms | +4.5 ms / +1.4 ms / +0.4 ms |
+| json-1MiB.json | 1048576 | 0.125, 5.40 ms | +68.1 ms / +19.1 ms / +2.0 ms | 0.114, 2.05 ms | +72.3 ms / +22.8 ms / +5.4 ms |
+| ui-screenshot.png | 93638 | 0.816, 1.03 ms | +0.3 ms / -0.6 ms / -0.9 ms | 0.700, 0.19 ms | +2.1 ms / +0.6 ms / +0.0 ms |
+| ui-screenshot-optimised.png | 101518 | 0.782, 1.07 ms | +0.7 ms / -0.5 ms / -0.9 ms | 0.611, 0.20 ms | +3.0 ms / +0.9 ms / +0.1 ms |
+| ui-screenshot-fastpng.png | 108262 | 0.503, 1.05 ms | +3.3 ms / +0.4 ms / -0.6 ms | 0.450, 0.18 ms | +4.6 ms / +1.4 ms / +0.3 ms |
+| ui-editor-2560x1440.png | 143989 | 0.854, 2.07 ms | -0.4 ms / -1.5 ms / -1.9 ms | 0.800, 0.62 ms | +1.7 ms / +0.1 ms / -0.4 ms |
+| flat-art-1920x1080.png | 423036 | 1.000, 0.94 ms | -0.9 ms / -0.9 ms / -0.9 ms | 1.000, 0.28 ms | -0.3 ms / -0.3 ms / -0.3 ms |
+| photo-800x500.png | 699869 | 1.000, 1.63 ms | -1.6 ms / -1.6 ms / -1.6 ms | 1.000, 1.02 ms | -1.0 ms / -1.0 ms / -1.0 ms |
+| photo-1600x1000.png | 1178841 | 1.000, 2.27 ms | -2.3 ms / -2.3 ms / -2.3 ms | 1.000, 0.31 ms | -0.3 ms / -0.3 ms / -0.3 ms |
+
+**Reading the numbers**
+
+1. *Text, source code, HTML, JSON compress well, as expected:* ratios 0.03 to 0.32 at 1 MiB (HTML 0.03 to 0.12 because the sample is repetitive boilerplate; JSON 0.11 to 0.13; source code 0.26 to 0.32;
+   licence prose 0.14 to 0.24 - the prose sample is full of repeated licence text, so it flatters the ratio: `xz -9` reaches 0.11 on it, and ordinary prose will compress less (not measured)).
+2. *But the absolute time saved is small and only exists on slow links.* A full 1 MiB of text, code, HTML or JSON saves 45-80 ms at 100 Mbit/s, 7-26 ms at 300 Mbit/s, and between -6 and +7 ms at 1 Gbit/s depending on the algorithm. With the standard library's
+   flate (the only option without a new dependency) compressing 1 MiB at level 1 costs 5-12 ms of CPU and **loses** at 1 Gbit/s on text and code (-3 and -6 ms), gaining only 2-3 ms on HTML and JSON. zstd-3 is 3-5x cheaper in CPU and still gains only 2-7 ms at 1 Gbit/s.
+3. *Small payloads gain nothing worth having.* 1 KiB: net 0 at any speed. 8 KiB: at most 0.4 ms at 100 Mbit/s. 64 KiB: 2.4-4.5 ms at 100 Mbit/s, 0.2-1.4 ms at 300 Mbit/s. Typical clipboard text is far below 64 KiB (not measured here).
+4. *Photographic PNG: no gain at all (ratio 1.000), and compressing it is a pure loss* of 0.3-2.3 ms. Flat-colour vector artwork saved as PNG: also 1.000. This agrees with the expectation.
+5. **The expectation is only partly right for PNG: UI screenshots DO compress.** Screenshots of flat user interfaces rendered by GTK compressed to 0.45-0.80 of their size with zstd-3 (0.50-0.85 with flate-1): deflate's 32 KiB window
+   and the encoder's settings leave redundancy that a larger-window compressor finds (`xz -9` gets 0.43-0.73 of the file). A PNG written with the fastest zlib level (some applications do this) compresses the most (0.45 with zstd). But these screenshots are
+   small (94-144 KB), so the absolute gain is 1.7-4.6 ms at 100 Mbit/s and 0.1-1.4 ms at 300 Mbit/s: invisible. A 4K flat-UI screenshot would be larger, but we did not measure one, and a real desktop with anti-aliasing,
+   shadows and photographs in it will compress less than these synthetic windows.
+6. *Where the user-visible time actually goes:* an image above 256 KiB waits the default 2 s settle delay before it is fetched (section 3), and fetch+apply is 3-36 ms. Compression could change the fetch part by milliseconds; it cannot touch the 2 s.
+7. *The break-even link speed* (bytes saved per CPU-second, for the 1 MiB text, code, HTML and JSON samples) is 0.5-1.6 Gbit/s for flate-1 and 1.4-9 Gbit/s for zstd-3: compression wins on any link slower than that, which is every
+   Wi-Fi link, but "wins" means tens of milliseconds on the largest ordinary payloads.
+
+**Limits of this measurement.** Wire throughput is assumed, not measured; no real LAN or Wi-Fi was used. Payloads come from this machine (prose is unrepresentatively repetitive; the screenshots are synthetic Xvfb
+renderings, not a real desktop; the photographs are two images). Single-threaded, one machine, sequential model (overlapping compression with sending would help slightly). The distribution of real clipboard
+sizes was not measured; if most copies are a few hundred bytes (likely), compression is irrelevant to nearly all of them. Compressed sizes include no protocol overhead.
+
+**Recommendation: not worth building for v1.0.0** (details and reasoning in `DECISIONS.md`, "M4 measurement"). It gains tens of milliseconds, only on slow links, only for the rarest large text payloads, and nothing for photographic images,
+at the price of a new dependency (or a 3-4x worse algorithm), a new attack surface (decompression bombs, a compress-then-encrypt side channel to analyse) and a larger test matrix.

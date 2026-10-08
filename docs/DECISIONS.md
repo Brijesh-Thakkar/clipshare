@@ -1531,6 +1531,41 @@ strengthened after a mutant that counted unreachable first attempts survived) an
 first message must be the NEXT copy. Mutants (all compiled): cap raised, rejections not carried across holds, unreachable attempts counted in the retry path and in the first
 attempt (the last found the weak test above).
 
+## 2026-10-08 — M4 measurement: would compression pay? Recommendation: no, not for v1.0.0 (OWNER DECIDES; nothing was built)
+
+**Scope of this entry.** Measure, report, stop. The measurement (method, every number, limits) is `docs/MEASUREMENTS.md` section 6, with the full tables in
+`docs/measurements/`. No daemon code was changed.
+
+**What the numbers say.**
+- Text, source code, HTML and JSON compress well (1 MiB samples: ratio 0.03-0.32), but the time saved is small and exists only on slow links: 45-80 ms at 100 Mbit/s, 7-26 ms at 300 Mbit/s, between -6 and +7 ms at
+  1 Gbit/s for 1 MiB. At 64 KiB it is 2-4.5 ms at 100 Mbit/s and about 1 ms at 300 Mbit/s; at 8 KiB and below it is nothing. With the standard library's flate (the only dependency-free choice) compression
+  LOSES at 1 Gbit/s on text and code; zstd would fix the CPU side (3-5x cheaper) but is a new dependency.
+- **PNG, against the expectation:** photographic PNG and flat vector artwork gain exactly nothing (ratio 1.000), as expected. **UI screenshots do compress** (0.45-0.80 with zstd, 0.50-0.85 with flate-1), because deflate's 32 KiB
+  window and the encoder's settings leave long-range redundancy; a PNG written at the fastest zlib level compresses most. The expectation "PNG gains nothing" is therefore wrong for flat-UI screenshots, but those
+  are small (94-144 KB in the samples), so the absolute gain is 1.7-4.6 ms at 100 Mbit/s: not perceptible. The caveats matter: the screenshots are synthetic GTK windows on Xvfb and a real desktop will compress less.
+- The user-visible latency of a large image is the 2 s settle delay of debounced pull; fetch+apply is 3-36 ms. Compression cannot touch the 2 s.
+
+**Recommendation.** Do not build compression for v1.0.0. It would save tens of milliseconds on the rarest, largest text payloads on slow links, nothing on photographs, and imperceptible time on screenshots, at the price of: a new
+dependency (or flate's worse economics), a decompression-bomb surface, a compress-then-encrypt analysis, and a larger test matrix. A measured no is a result. Revisit only if real users report slow transfers of large text
+on slow links (the flag bit stays reserved, so nothing blocks adding it in a v1.x). What is NOT known and would change the answer: real LAN/Wi-Fi throughput, the real distribution of clipboard sizes (probably almost all
+under 10 KB, where compression is irrelevant), and real-desktop screenshot sizes.
+
+**If the owner decides to build it anyway: requirements, fixed now.**
+1. *Flag.* Use the reserved bit 0 of the v3 header flags (`FlagCompressed`) and bits 1-3 for the algorithm id; the flags are inside the authenticated header, so a peer cannot be tricked into (or out of) decompressing. A receiver that
+   does not implement the algorithm refuses the message (flags fail closed) and the ack says so. Only text-like formats are compressed; PNG never is.
+2. *Size floor.* Never compress below 16 KiB (the measurements show nothing worth having under 64 KiB at 300 Mbit/s and above); below it the message is sent exactly as today.
+3. *Decompression bombs.* The limit that matters is the DECOMPRESSED size: decompress through a reader capped at `max-payload-size` (+1 to detect overflow) and abort the instant the cap is exceeded, never allocating from a
+   declared size. The body limit on the wire (10 MiB) does not protect: flate expands up to about 1000:1, so a legitimate-looking 10 MiB body could claim 10 GiB. Must be tested with a CRAFTED bomb (a few KiB of
+   zeros declaring gigabytes out), at the wire layer and at the daemon, with a mutant that checks only the compressed size failing the test.
+4. *CRIME/BREACH (compress-then-encrypt side channel), written down either way.* The attack needs (a) attacker-influenced bytes compressed in the same message as a secret, and (b) the ability to observe the compressed length and repeat with
+   adaptive guesses. ClipShare differs from HTTP: the attacker does not control a request field. But the premises are not absent. (b) holds against the passive LAN observer (A1): message lengths are in the plaintext header, and compression
+   makes the length depend on the content. (a) holds in one realistic case: the user copies a selection that mixes attacker-controlled text with a secret (a web page that displays an API key next to attacker-written text).
+   The attack also needs many adaptive copies by the victim, which an attacker cannot normally cause (browsers require a user gesture to write the clipboard). Verdict: low practical risk, not zero; compression also
+   leaks "this content is repetitive" to the observer, which uncompressed messages do not (they leak only size). Mitigations if built: compress only above the size floor, never compress images, make compression a documented opt-in
+   (`compression: on`, default off) rather than automatic, and state the residual risk in `THREAT_MODEL.md`. Padding would defeat the leak and cost the savings, so it is not proposed.
+5. *Interoperability.* A sender compresses only if the peer advertises support (an ack bit or a beacon capability); otherwise it sends uncompressed. Mixed networks keep working.
+6. *Measurement gate.* Re-run `benchmarks/compress` on the chosen algorithm inside the daemon (including the receiver's cap) and record the end-to-end effect before merging.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

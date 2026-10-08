@@ -1566,6 +1566,87 @@ under 10 KB, where compression is irrelevant), and real-desktop screenshot sizes
 5. *Interoperability.* A sender compresses only if the peer advertises support (an ack bit or a beacon capability); otherwise it sends uncompressed. Mixed networks keep working.
 6. *Measurement gate.* Re-run `benchmarks/compress` on the chosen algorithm inside the daemon (including the receiver's cap) and record the end-to-end effect before merging.
 
+## 2026-10-08 — v1.0.0 prep: the -password flag is REMOVED (BREAKING)
+
+**Decision (owner, closing RELEASE-SCOPE D1).** `-password` is deleted; `-password-file <path>` (and `-password-file -` for stdin) is the only way to supply the secret.
+A secret on the command line is visible to every local user (`ps`, `/proc/<pid>/cmdline`) and stays in the shell history; the flag had been deprecated since M1. The cheapest
+moment to delete an insecure flag is before 1.0, because afterwards removing it is a breaking change of a released interface.
+**What a user who still passes it sees.** The flag stays DEFINED internally, as a boolean that never fails to parse, only so that the generic "flag provided but not defined"
+(and the `invalid value "<your secret>" for flag -password` message of a failing value flag, which would echo the secret) never appears. Any spelling (`-password X`, `--password X`,
+`-password=X`, a bare `-password`) ends in one error: it was removed in v1.0.0 and why, the exact replacement (a 0600 file and `-password-file`, or `-password-file -` for stdin),
+that every machine needs the same password, and exit status 78 (configuration error: a supervisor does not restart-loop it). The secret typed is never echoed. `-config -password`
+(a value that merely looks like the flag) is not mistaken for it. `-h` still lists `-password` as removed, which the README-vs-code test requires the README table to mention.
+**Changed with it:** README, THREAT_MODEL, STATUS, unit and daemon-level tests (the real binary exits 78 with the message). The one remaining use is the netns harness's NEGATIVE CONTROL,
+which runs a binary built from the commit before the discovery fix; that binary predates `-password-file`, so it is given a throwaway secret the old way inside a private namespace (commented there).
+**Evidence.** Mutants (compiled, failed a named test): removal check disabled fails the unit and daemon tests; making the flag a value flag fails the "bare `-password`" case (added after
+that mutant survived the first set of cases).
+
+## 2026-10-08 — v1.0.0 prep: a daemon that cannot send its beacon now says so (closes RELEASE-SCOPE B1)
+
+`sendBeacon` returned silently on a failed address resolution or a failed write, so a daemon with a wrong `-bcast` or no network ran and synced with nobody. It now reports through a callback
+(`Registry.SetOnSendError`, the same pattern as the M3.6 warnings) and the daemon logs a WARN per distinct error text per 5 minutes (the fault repeats every 3 s): "this machine cannot announce itself to peers",
+with the broadcast address, the OS error and what to check. Proven at three levels: a unit test (unresolvable destination, a failing write, and a successful send that reports nothing), and a daemon-level test
+that runs the REAL daemon in a network namespace with no usable network (`bwrap --unshare-net`; skipped where bubblewrap cannot create one, `CLIPSHARE_REQUIRE_BWRAP=1` makes that a failure), where the kernel itself answers
+"network is unreachable": exactly one WARN across several beacon intervals. Mutants (compiled, each failed): the write error ignored; the throttle disabled. A finding on the way: in a namespace with a down loopback, a socket
+bound to 127.0.0.1 can still "send" a broadcast (via lo), so the test binds `:port` like the production default.
+
+## 2026-10-08 — SECURITY.md: private vulnerability reporting is on
+
+The owner enabled GitHub private vulnerability reporting. The "not confirmed to be enabled yet" sentence, the public-issue fallback paragraph and the maintainer TODO are deleted from `SECURITY.md`, which now
+sends reporters to the Security tab's "Report a vulnerability" flow (direct link to the advisory form) and describes the supported versions as "the latest release and current main". I could not verify the setting from here;
+before the tag, submit one test report from another account to confirm the flow works (RELEASE-SCOPE item 2).
+
+## 2026-10-08 — v1.0.0 prep: `-version`
+
+`clipshare -version` prints `clipshare <version> (commit <hash>, built <UTC time>, <go version>, protocol <n>)` and exits 0 before anything that needs a password or a display (the protocol number is included because every peer
+must speak the same one). Version, commit and date are stamped at build time with `-ldflags "-X main.version=... -X main.commit=... -X main.date=..."`; an unstamped build says `dev` and `unknown` rather than guessing (I did not read
+`debug.ReadBuildInfo`: a plain `go build` would then print a commit in some trees and not in others, and tests would depend on the checkout). The README documents the exact release build command, and the drift test goes further than the
+flag table: it takes the `-X` variable names FROM THE README, builds the daemon with that shape, and requires the values in `-version`, because the linker silently ignores a `-X` for a variable that does not exist, so a rename in the
+code would otherwise leave every release reporting `dev`. Mutants (compiled, failed): a README variable misspelled; the date ignored by `versionString`.
+
+## 2026-10-08 — v1.0.0 prep: third-party licence notices ship as THIRD_PARTY_LICENSES
+
+**What ships.** A single file, `THIRD_PARTY_LICENSES`, in the repository root and (via `scripts/build-release.sh`) in every release tarball. A Go binary is statically linked, so it contains the code of every module it is built from, and the
+BSD and MIT licences require their notices to accompany binary redistribution. The file holds, for each module the daemon is actually built from (`go list -deps`, not just `go.mod`), the SPDX identifier, why it is used, and the module's LICENSE
+(and NOTICE, for `gopkg.in/yaml.v3`, which is MIT plus Apache-2.0 portions) verbatim from the module cache: `github.com/jezek/xgb` v1.3.1 (BSD-3-Clause, the X11 client chosen in M3), `golang.org/x/crypto` v0.45.0 and `golang.org/x/sys` v0.38.0
+(BSD-3-Clause), `gopkg.in/yaml.v3` v3.0.1. The Go runtime and standard library (also BSD-3-Clause, same text as x/crypto's) are credited in their own section. Test-only modules are not linked and not listed.
+**Keeping it true.** `scripts/gen-third-party.sh` generates the file and REFUSES a dependency it has no table entry for, so a new dependency must be read by a person before it ships. `cmd/clipshare/licenses_test.go` compares the committed file with the
+real dependency set: a missing section, a licence that is not verbatim (for example after a version bump), or a section for something no longer linked fails the build. Shown by deleting a section, adding a stale one and editing licence text.
+**go.mod.** While doing this, `go mod tidy` showed `github.com/jezek/xgb` still marked `// indirect` from when it was added by `go get`, although `pkg/clipboard/x11` imports it directly. Fixed (it is a direct requirement); no version changed.
+
+## 2026-10-08 — v1.0.0 prep: CONTRIBUTING.md and CODE_OF_CONDUCT.md
+
+**CONTRIBUTING.md** is built from the standing rules in `STATUS.md` section 5, rewritten for a human contributor: build and test commands (with the packages the e2e tests need and the `CLIPSHARE_REQUIRE_*` switches that turn a skip into a
+failure), the ten rules that each come from a bug we had (no content in logs, no invented crypto, hostile peers, silent failures are bugs, cross-process proof, no absence-after-sleep, mutants that compile and fail by name, dependencies,
+"unverified" instead of green), commit conventions, and the pull request process (branch from an up-to-date `main`, one topic per PR, never push to `main`, CI green, say what you could not verify, protocol changes need a compatibility
+argument). The AI-session rule "never push" is deliberately not copied: it is a rule between the owner and an assistant, not for contributors.
+**CODE_OF_CONDUCT.md** is Contributor Covenant 2.1. Two things for the owner (also in RELEASE-SCOPE item 4): I reproduced the standard text from knowledge because there is no network access here, so it must be diffed against the official file before the tag;
+and the template's enforcement contact is a placeholder I did not fill with your email address (publishing it was not mine to decide), so it names GitHub's private reporting form and the maintainer's profile instead.
+**Test.** `cmd/clipshare/docs_test.go` requires both files, the Covenant's required sections and no leftover placeholder, requires the README to mention CONTRIBUTING, the Code of Conduct, SECURITY, LICENSE and THIRD_PARTY_LICENSES, and checks that every
+`scripts/`, `deployments/systemd/`, `docs/` and `benchmarks/` path named in CONTRIBUTING.md and README.md exists. Shown by naming a script that does not exist and by restoring the template placeholder.
+
+## 2026-10-08 — v1.0.0 prep: CI fixes (cross-compile targets, blocking netns job) and what the GitHub runs showed
+
+**Cross-compile.** linux/amd64 and linux/arm64, CGO-free; the darwin/arm64 build is dropped. Why it was there: it came in with the very first CI workflow (commits `51e16cc`/`b41101b`, before the X11 backend decision), not for any
+reason of its own; the daemon needs X11 and xclip, macOS is out of v1 scope, and a build that compiles but cannot work is a false assurance.
+**Netns job.** `continue-on-error` is removed as instructed. Reading the GitHub logs first showed that its "green" had SKIPPED scenarios 3-4 ("Xvfb and xclip ... not installed"): the job never installed them. So the green covered scenarios 1-2 and the
+negative control only. The job now installs xclip and xvfb, builds the X-isolation probe, and sets `NETNS_REQUIRE_X11=1`, which makes a missing tool a FAILURE in the harness instead of a skip. Scenarios 3-4 therefore run on a GitHub runner for the first time
+with this change; if they fail there for a runner-specific reason, the now-blocking job will say so on this branch's PR.
+**Does CI fail on a broken commit?** It does, and the runs prove it: the PRs for M3.5 and M3.6 and the merge to `main` of M3.6 and M4 FAILED in the `-race` step on `TestPollingReportsTheSameSkipOnce` (a race in my own test, fixed in `fa1438d`), while the same
+tree passed locally. `cmd/clipshare/ci_test.go` now pins the configuration: gofmt, `go vet ./...`, `go build`, `go test -race ./...` with `CLIPSHARE_REQUIRE_X11` and `CLIPSHARE_REQUIRE_GTK` set, both Linux architectures, no darwin, a blocking netns job
+that installs the tools; and it runs the formatting step's real command against an unformatted and a formatted file. Shown failing by removing `-race`, blanking a REQUIRE variable and putting the old settings back.
+
+## 2026-10-08 — v1.0.0 prep: the release script and release notes; and the version number problem (owner decision D3)
+
+**`scripts/build-release.sh [VERSION [OUTDIR]]`** builds linux/amd64 and linux/arm64 tarballs (CGO-free, `-trimpath`, version/commit/date stamped by the README's `-ldflags` command), each holding the binary, LICENSE, THIRD_PARTY_LICENSES,
+README, CHANGELOG, SECURITY and the systemd unit and installer, with sorted, owner-normalised tar contents, plus `SHA256SUMS`. It refuses to run if any of those files is missing, and does not tag, upload or publish. A test builds both,
+checks the contents, runs the amd64 binary's `-version`, and corrupts a tarball to prove `sha256sum -c` catches it. **`CHANGELOG.md`** states in its first lines that Gate A was not passed, then what works, the BREAKING changes, the known
+limitations and what has only been verified on one machine.
+**The version number cannot be v1.0.0.** While writing the notes I found that a tag `v1.0.0` ("Release v1.0.0: Initial stable release of ClipShare", 2026-09-30, commit `240fd92`, the original unhardened code) has been public on `origin` since before
+this work. The release prepared here is incompatible with it (wire protocol, the removed flag, the key derivation), so under semantic versioning it is a new MAJOR version, and reusing `v1.0.0` would mean rewriting a published tag, which is off limits.
+I did not choose a number: the notes call the section "Unreleased", user-visible strings no longer say "removed in v1.0.0" (they say "has been removed"), and RELEASE-SCOPE gained decision D3 with a recommendation (`v2.0.0`).
+Documents that still use "v1.0.0" as the name of this release (RELEASE-SCOPE's title, STATUS, older DECISIONS entries) are the owner's to rename once the number is decided; I left them rather than guess.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

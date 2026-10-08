@@ -120,7 +120,8 @@ func TestPollingReportsTheSameSkipOnce(t *testing.T) {
 	}
 
 	board.ok.Store(true)
-	tk.tick(t) // a successful read resets the memory
+	tk.tick(t) // a successful read resets the memory ...
+	tk.tick(t) // ... barrier: a tick is accepted only after the previous one was fully processed, so the board must not change before this returns
 	board.ok.Store(false)
 	tk.tick(t)
 	sk.next(t)

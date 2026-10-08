@@ -168,7 +168,7 @@ func TestConfigFileInXDGDirIsPickedUpWithoutFlag(t *testing.T) {
 	}
 }
 
-// The password may only come from -password-file / -password, never YAML.
+// The password may only come from -password-file (or stdin), never YAML.
 func TestYAMLCannotCarryThePassword(t *testing.T) {
 	isolate(t)
 	p := yamlFile(t, "password: hunter2-sentinel\n")
@@ -181,14 +181,56 @@ func TestYAMLCannotCarryThePassword(t *testing.T) {
 	}
 }
 
-func TestSecretFlagsAreCarriedSeparatelyFromConfig(t *testing.T) {
+func TestPasswordFileIsCarriedSeparatelyFromConfig(t *testing.T) {
 	isolate(t)
-	o, err := parse(t, "-password-file", "/some/file", "-password", "x")
+	o, err := parse(t, "-password-file", "/some/file")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.passwordFile != "/some/file" || o.password != "x" {
-		t.Fatalf("secret flags lost: %+v", o)
+	if o.passwordFile != "/some/file" {
+		t.Fatalf("the password file was lost: %+v", o)
+	}
+}
+
+// BREAKING in v1.0.0: -password is gone (the secret was visible to every local user in ps, /proc/PID/cmdline and the shell history).
+// Whoever still passes it must be told exactly what to use instead, in every spelling the flag package would have accepted, and the
+// secret they typed must not be echoed back. It must not be confused with -password-file.
+func TestTheRemovedPasswordFlagSaysWhatToUseInstead(t *testing.T) {
+	isolate(t)
+	const secret = "typed-secret-sentinel"
+
+	for _, args := range [][]string{
+		{"-password", secret},
+		{"--password", secret},
+		{"-password=" + secret},
+		{"--password=" + secret},
+		{"-listen", ":9999", "-password", secret},
+		{"-password"}, // no value at all: still the removal message, not "flag needs an argument"
+	} {
+		_, err := parse(t, args...)
+		if err == nil {
+			t.Errorf("%v: accepted", args)
+			continue
+		}
+		msg := err.Error()
+		for _, want := range []string{"-password", "removed", "-password-file", "chmod 600", "stdin"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("%v: the error does not mention %q: %s", args, want, msg)
+			}
+		}
+		if strings.Contains(msg, secret) {
+			t.Errorf("%v: the error echoes the secret", args)
+		}
+		if strings.Contains(msg, "flag provided but not defined") {
+			t.Errorf("%v: the generic flag error leaked through: %s", args, msg)
+		}
+	}
+
+	// The real flag is untouched, and a lookalike value is not mistaken for the removed flag.
+	for _, args := range [][]string{{"-password-file", "/some/file"}, {"--password-file=/x"}, {"-config", "-password"}} {
+		if _, err := parse(t, args...); err != nil && strings.Contains(err.Error(), "removed") {
+			t.Errorf("%v: wrongly treated as the removed flag: %v", args, err)
+		}
 	}
 }
 
@@ -199,7 +241,7 @@ func TestHelpIsNotAnError(t *testing.T) {
 	if !isHelp(err) {
 		t.Fatalf("got %v", err)
 	}
-	for _, f := range []string{"-listen", "-bcast", "-bcast-listen", "-interval", "-max-payload-size", "-log-level", "-config", "-password-file", "-password"} {
+	for _, f := range []string{"-listen", "-bcast", "-bcast-listen", "-interval", "-max-payload-size", "-log-level", "-config", "-password-file"} {
 		if !strings.Contains(out.String(), f) {
 			t.Errorf("usage is missing %s", f)
 		}

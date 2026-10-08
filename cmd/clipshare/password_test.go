@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,39 +18,16 @@ func TestResolvePassword(t *testing.T) {
 	loader := secret.Loader{UID: os.Getuid()}
 
 	t.Run("file", func(t *testing.T) {
-		var warn bytes.Buffer
-		got, err := resolvePassword("", good, loader, &warn)
-		if err != nil || got != "from-file" || warn.Len() != 0 {
-			t.Fatalf("got %q err %v warn %q", got, err, warn.String())
-		}
-	})
-
-	t.Run("deprecated flag warns and names the leak", func(t *testing.T) {
-		var warn bytes.Buffer
-		got, err := resolvePassword("cli-secret", "", loader, &warn)
-		if err != nil || got != "cli-secret" {
+		got, err := resolvePassword(good, loader)
+		if err != nil || got != "from-file" {
 			t.Fatalf("got %q err %v", got, err)
 		}
-		w := warn.String()
-		for _, want := range []string{"DEPRECATED", "/proc", "history", "-password-file"} {
-			if !strings.Contains(w, want) {
-				t.Errorf("warning missing %q: %s", want, w)
-			}
-		}
-		if strings.Contains(w, "cli-secret") {
-			t.Error("warning must not echo the password")
-		}
 	})
 
-	t.Run("both is an error", func(t *testing.T) {
-		if _, err := resolvePassword("x", good, loader, &bytes.Buffer{}); err == nil {
-			t.Fatal("expected error")
-		}
-	})
-
-	t.Run("neither is an error", func(t *testing.T) {
-		if _, err := resolvePassword("", "", loader, &bytes.Buffer{}); err == nil {
-			t.Fatal("expected error")
+	t.Run("no source is an error that says what to use", func(t *testing.T) {
+		_, err := resolvePassword("", loader)
+		if err == nil || !strings.Contains(err.Error(), "-password-file") || !strings.Contains(err.Error(), "stdin") {
+			t.Fatalf("err = %v", err)
 		}
 	})
 
@@ -61,7 +37,7 @@ func TestResolvePassword(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = os.Chmod(bad, 0o644)
-		if _, err := resolvePassword("", bad, loader, &bytes.Buffer{}); err == nil {
+		if _, err := resolvePassword(bad, loader); err == nil {
 			t.Fatal("expected error")
 		}
 	})

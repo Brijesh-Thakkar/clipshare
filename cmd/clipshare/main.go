@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"log/slog"
 	"net"
@@ -33,6 +34,10 @@ func main() {
 		if isHelp(err) {
 			os.Exit(0)
 		}
+		if errors.Is(err, errShowVersion) {
+			fmt.Println(versionString())
+			os.Exit(0)
+		}
 		// Exit status 78 (see fatalConfig) tells a supervisor not to retry.
 		// flag already printed its own message for parse errors.
 		fatalConfig("clipshare: %v", err)
@@ -49,7 +54,7 @@ func main() {
 		fatalConfig("%v", err)
 	}
 
-	pw, err := resolvePassword(opts.password, opts.passwordFile, secret.NewLoader(), os.Stderr)
+	pw, err := resolvePassword(opts.passwordFile, secret.NewLoader())
 	if err != nil {
 		fatalConfig("%v", err)
 	}
@@ -199,6 +204,7 @@ func main() {
 	registry.SetOnNewPeer(func(discovery.Peer) { dispatcher.PeerAppeared() })
 	registry.SetOnIncompatible(newIncompatibleBeaconLogger(time.Minute))
 	registry.SetOnUnusable(newUnusableBeaconLogger(5 * time.Minute))
+	registry.SetOnSendError(newBeaconSendErrorLogger(5 * time.Minute))
 	go dispatcher.Run(ctx)
 
 	if err := registry.Start(ctx); err != nil {

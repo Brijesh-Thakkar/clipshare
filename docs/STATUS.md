@@ -102,7 +102,7 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 7. The watcher swallows all clipboard read errors silently, so a broken `xclip` mid-run is invisible.
 8. `sendBeacon` ignores resolve/send errors (config validation catches most bad values at startup).
 9. ~~`transport.Server`'s handler lacks the peer address~~ — fixed in M3 (handler receives the remote address; logs include `remote`).
-10. `-password` (deprecated, leaks via `ps`/history) is still accepted; removal is planned for "a later release".
+10. ~~`-password` (deprecated, leaks via `ps`/history)~~ — **removed** (BREAKING); passing it is an error that names `-password-file`.
 
 **Security limitations (accepted for the shared-password model; see `THREAT_MODEL.md`)**
 11. No per-device identity/revocation, no forward secrecy; the Argon2id salt is a fixed constant, so
@@ -135,7 +135,7 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 19. Release/handoff hygiene: `pkg/ipc` and `pkg/storage` are empty untracked dirs.
 
 **Owner action items (not code)**
-- Enable **private vulnerability reporting** on the GitHub repo, then edit `SECURITY.md` per its TODO comment.
+- ~~Enable **private vulnerability reporting** on the GitHub repo, then edit `SECURITY.md` per its TODO comment.~~ Done 2026-10-08 (owner enabled it; `SECURITY.md` points at the advisory flow).
 - Run **GATE A** (below). Review, merge and push the stacked branches (nothing is pushed).
 
 ## 4. Everything still unverified

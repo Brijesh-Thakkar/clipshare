@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -220,6 +221,55 @@ func TestInstallScriptRejectsUnknownInput(t *testing.T) {
 	for _, args := range [][]string{{}, {"frobnicate"}, {"install", "--bogus"}, {"uninstall", "--bogus"}} {
 		if _, err := e.run(args...); err == nil {
 			t.Errorf("%v: accepted", args)
+		}
+	}
+}
+
+// BREAKING in v1.0.0: the real binary refuses -password, exits with the configuration-error status (so a supervisor does not restart-loop it) and
+// says exactly what to use instead, without echoing what the user typed.
+func TestTheRemovedPasswordFlagIsRefusedByTheBinary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	bin := buildDaemon(t, t.TempDir())
+
+	for _, args := range [][]string{{"-password", "typed-secret-sentinel"}, {"-password=typed-secret-sentinel"}} {
+		out, err := exec.Command(bin, args...).CombinedOutput()
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 78 {
+			t.Errorf("%v: exit = %v, want 78", args, err)
+		}
+		for _, want := range []string{"removed", "-password-file", "stdin"} {
+			if !strings.Contains(string(out), want) {
+				t.Errorf("%v: output lacks %q: %s", args, want, out)
+			}
+		}
+		if strings.Contains(string(out), "typed-secret-sentinel") {
+			t.Errorf("%v: the secret was echoed", args)
+		}
+	}
+}
+
+// `-version` on the real binary, stamped the way a release is built: it answers before anything else is needed (no password, no display) and exits 0.
+func TestVersionOfAStampedBinary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the daemon")
+	}
+	bin := filepath.Join(t.TempDir(), "clipshare")
+	ld := "-X main.version=v9.9.9-e2e -X main.commit=feedbee -X main.date=2030-01-02T03:04:05Z"
+	if out, err := exec.Command("go", "build", "-ldflags", ld, "-o", bin, "../../cmd/clipshare").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+
+	cmd := exec.Command(bin, "-version")
+	cmd.Env = []string{"PATH=/nonexistent"} // no DISPLAY, no xclip, no password: -version must not care
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("-version failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{"v9.9.9-e2e", "feedbee", "2030-01-02T03:04:05Z", "protocol 3"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("output lacks %q: %s", want, out)
 		}
 	}
 }

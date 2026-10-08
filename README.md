@@ -45,7 +45,7 @@ every machine that shares your password. Peers are fully trusted (see the securi
 
 ClipShare uses a **shared password**. Every device knows the same password;
 there are no per-device identities. See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)
-for the full picture and [`SECURITY.md`](SECURITY.md) to report a vulnerability.
+for the full picture and [`SECURITY.md`](SECURITY.md) to report a vulnerability. To contribute, read [`CONTRIBUTING.md`](CONTRIBUTING.md); everyone taking part is bound by the [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
 **What it does:**
 
@@ -71,8 +71,8 @@ for the full picture and [`SECURITY.md`](SECURITY.md) to report a vulnerability.
 - This version is **not wire-compatible** with earlier versions.
 - Behaviour across two real machines has not yet been verified on real hardware.
 
-**Keep the password off the command line.** `-password` is deprecated: it is
-visible to other users via `ps` and stays in your shell history. Use a file:
+**The password goes in a file, never on the command line.** The `-password` flag has been **removed** (a breaking change since the original release of 2026-09-30) (a secret on the command line is visible to every
+local user via `ps` and `/proc/<pid>/cmdline`, and stays in your shell history); passing it is an error that tells you what to do. Use a file:
 
 ```bash
 umask 077
@@ -138,6 +138,15 @@ cd clipshare
 # Build binary
 go build -o bin/clipshare ./cmd/clipshare
 ```
+
+**Release build, with the version stamped in** (this is what a release uses; `clipshare -version` then reports it):
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(git describe --tags --always --dirty) -X main.commit=$(git rev-parse --short HEAD) -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o bin/clipshare ./cmd/clipshare
+./bin/clipshare -version    # clipshare v1.0.0 (commit abc1234, built 2026-..., go1.26, protocol 3)
+```
+
+A plain `go build` works too and reports `dev` and `unknown`. `scripts/build-release.sh [VERSION [OUTDIR]]` builds the linux/amd64 and linux/arm64 tarballs (binary, `LICENSE`, `THIRD_PARTY_LICENSES`, README, changelog, systemd files) and `SHA256SUMS`; it does not tag or publish anything.
 
 ---
 
@@ -318,9 +327,10 @@ authoritative flag list.
 | `-clipboard-backend` | `clipboard_backend` | `auto` | How clipboard changes are detected: `auto` uses X11 change events when available (no polling, and copying identical content again is noticed) and falls back to polling; `xclip` always polls every `-interval` |
 | `-pull-threshold` | `pull_threshold` | `262144` | Items of at least this many bytes are announced with a small message and sent only when a receiver asks for them (**debounced pull**: copying several large items in a row transfers only the last). `0` sends everything inline. This is not lazy transfer: receivers ask after a short delay, not when you paste |
 | `-pull-settle` | `pull_settle` | `2s` | How long a receiver waits for a newer announcement before fetching the latest (100ms to 1m) |
+| `-version` | n/a | off | Print the version, commit, build date and wire protocol, then exit |
 | `-config` | n/a | see below | Path to a YAML config file |
 | `-password-file` | **not allowed in YAML** | none | **A password source is required.** File holding the shared password (mode 0600, owned by you); `-` reads stdin |
-| `-password` | **not allowed in YAML** | none | **Deprecated and insecure** (visible in `ps` and shell history). Use `-password-file` |
+| `-password` | n/a | removed | **Removed (breaking).** Passing it is an error that explains what to use instead: `-password-file` |
 
 ### Config file
 
@@ -446,3 +456,7 @@ clipshare/
 ## License
 
 Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for more information.
+
+A ClipShare binary is statically linked and contains third-party code (the Go runtime and standard library, `golang.org/x/crypto`, `golang.org/x/sys`, `gopkg.in/yaml.v3` and the X11 protocol
+client `github.com/jezek/xgb`), each under its own licence. Their licence texts are in [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES), which ships in the repository and in every release tarball and is
+checked against the real dependency set by a test (`scripts/gen-third-party.sh` regenerates it; it refuses a dependency it has no licence entry for).

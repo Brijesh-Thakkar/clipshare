@@ -9,6 +9,7 @@
 #                                             # the test can actually fail. Set OLD_BIN=/path to use a
 #                                             # prebuilt pre-fix binary instead of building from git.
 #   sudo ONLY=3,4 ./scripts/netns-test.sh     # run only some scenarios (1 2 3 4 control)
+#   NETNS_REQUIRE_X11=1 ...                   # a missing Xvfb/xclip FAILS scenarios 3-4 instead of skipping them (CI sets this)
 #   sudo ./scripts/netns-test.sh cleanup      # remove leftovers from a killed run
 #
 # REQUIRES ROOT (network namespaces need CAP_SYS_ADMIN/CAP_NET_ADMIN). It never
@@ -192,7 +193,8 @@ start_daemon() {
       -password-file "$TMP/secret" -interval 200ms -clipboard-backend xclip -log-level debug \
       > "$TMP/$name.log" 2>&1 &
   else
-    # Pre-fix daemon: original flag set, password on the command line.
+    # Pre-fix daemon: the commit BEFORE the discovery fix predates -password-file, so the negative control must give it the secret the old way. This is the
+    # only place the removed flag is still used, against a throwaway password inside a private namespace.
     ip netns exec "$ns" env "PATH=$TMP/fakebin:$PATH" "DISPLAY=:fake" "FAKE_CLIP_FILE=$TMP/clip-$name" \
       "$bin" -listen ":${TCP_PORT}" -bcast "$bcast" -bcast-listen ":${UDP_PORT}" \
       -password "$PASSWORD" -interval 200ms \
@@ -502,6 +504,10 @@ scenario_images() {
   log "== ${title} =="
 
   if ! command -v Xvfb >/dev/null || ! command -v xclip >/dev/null; then
+    if [ -n "${NETNS_REQUIRE_X11:-}" ]; then
+      fail "Xvfb and xclip are required for the image scenarios and are not installed (NETNS_REQUIRE_X11 is set)"
+      return
+    fi
     log "  SKIPPED: Xvfb and xclip are required for the image scenarios (not installed)"
     return
   fi

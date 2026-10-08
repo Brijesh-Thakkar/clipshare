@@ -57,20 +57,18 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # The platforms in scope for v1: Linux on amd64 and arm64 (CGO-free, so no cross toolchain). macOS and Windows are out of scope (the daemon needs X11).
       - name: Build Linux (amd64)
-        run: GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/clipshare
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/clipshare
 
-      - name: Build macOS (arm64)
-        run: GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/clipshare
+      - name: Build Linux (arm64)
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/clipshare
 
   netns-integration:
     name: Network-namespace integration (two daemons, separate IPs)
     runs-on: ubuntu-latest
-    # NON-BLOCKING until it has gone green once on a real runner: this job was
-    # written and verified locally (in a privileged container), but GitHub's
-    # runner kernel/sudo behaviour could not be checked from there. After the
-    # first green run, delete the next line so a failure blocks merges.
-    continue-on-error: true
+    # Blocking. (It was non-blocking until it had gone green on a real runner; it has. Note that its image scenarios 3-4 used to be SKIPPED there for lack
+    # of xclip and Xvfb, so that green covered scenarios 1-2 and the negative control only; they are now installed and a missing tool fails.)
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -83,15 +81,21 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build daemon (CGO-free) and the pre-fix control binary
+      - name: Install the X11 tools scenarios 3-4 need
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xclip xvfb
+
+      - name: Build daemon (CGO-free), the X-isolation probe and the pre-fix control binary
         run: |
           CGO_ENABLED=0 go build -o bin/clipshare ./cmd/clipshare
+          CGO_ENABLED=0 go build -o bin/xprobe ./internal/xtest/cmd/xprobe
           rm -rf /tmp/old-src && mkdir /tmp/old-src
           git archive "$(git rev-parse d19e27f^)" | tar -x -C /tmp/old-src
           (cd /tmp/old-src && CGO_ENABLED=0 GOFLAGS=-mod=mod go build -o "$GITHUB_WORKSPACE/bin/clipshare-old" ./cmd/clipshare)
 
       - name: Run netns harness (needs root for network namespaces)
-        run: sudo env "OLD_BIN=$GITHUB_WORKSPACE/bin/clipshare-old" ./scripts/netns-test.sh --negative-control
+        run: sudo env "OLD_BIN=$GITHUB_WORKSPACE/bin/clipshare-old" NETNS_REQUIRE_X11=1 ./scripts/netns-test.sh --negative-control
 
       - name: Remove any leftover namespaces
         if: always()

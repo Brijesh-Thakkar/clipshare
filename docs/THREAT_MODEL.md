@@ -89,8 +89,8 @@ version is reported to the operator from an authenticated beacon, so the report 
 9. **Availability under a distributed LAN flood.** Per-IP limits stop one host;
    many hosts can still keep the 32 slots busy. A LAN attacker can jam a LAN
    anyway.
-10. **The password is in process memory** and, if `-password` is used, on argv.
-    A same-user attacker can read the password file.
+10. **The password is in process memory** and in the password file (mode 0600, owner-checked). A same-user attacker can read both. It is never on
+    the command line: the `-password` flag has been removed.
 11. **No protection against a hostile X11 client** reading or writing the
     clipboard locally, and the daemon writes remote text into the clipboard
     unconditionally: a *legitimate* peer (or A4) can put dangerous text there

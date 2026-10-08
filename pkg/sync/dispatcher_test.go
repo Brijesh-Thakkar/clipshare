@@ -16,6 +16,8 @@ type fakeNet struct {
 	delivered int // what send reports; -1 means "len(peers)"
 	sent      []sendRecord
 	onSend    func()
+	rejected  int    // peers that refuse the copy (delivered is then 0)
+	reason    string // what they say
 }
 
 type sendRecord struct {
@@ -24,7 +26,12 @@ type sendRecord struct {
 }
 
 func (f *fakeNet) setPeers(p ...string) { f.mu.Lock(); f.peers = p; f.mu.Unlock() }
-func (f *fakeNet) setDelivered(n int)   { f.mu.Lock(); f.delivered = n; f.mu.Unlock() }
+func (f *fakeNet) setDelivered(n int)   { f.mu.Lock(); f.delivered, f.rejected = n, 0; f.mu.Unlock() }
+func (f *fakeNet) setRejecting(n int, why string) {
+	f.mu.Lock()
+	f.delivered, f.rejected, f.reason = 0, n, why
+	f.mu.Unlock()
+}
 
 func (f *fakeNet) peerList() []string {
 	f.mu.Lock()
@@ -32,7 +39,7 @@ func (f *fakeNet) peerList() []string {
 	return append([]string(nil), f.peers...)
 }
 
-func (f *fakeNet) send(_ context.Context, peers []string, item clipboard.Item, meta Meta) int {
+func (f *fakeNet) send(_ context.Context, peers []string, item clipboard.Item, meta Meta) SendResult {
 	f.mu.Lock()
 	f.sent = append(f.sent, sendRecord{append([]string(nil), peers...), string(item.Data)})
 	n := f.delivered
@@ -40,11 +47,12 @@ func (f *fakeNet) send(_ context.Context, peers []string, item clipboard.Item, m
 		n = len(peers)
 	}
 	hook := f.onSend
+	rej, why := f.rejected, f.reason
 	f.mu.Unlock()
 	if hook != nil {
 		hook()
 	}
-	return n
+	return SendResult{Delivered: n, Rejected: rej, Reason: why}
 }
 
 func (f *fakeNet) payloads() []string {

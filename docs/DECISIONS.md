@@ -1515,6 +1515,22 @@ faster clock and the loser is logged at INFO on the receiver.
 **Still silent, deliberately or not yet:** copied passwords are synced (documented in the README, not "fixed": honouring the hints is a feature, not a
 bug). The old README claim that an over-limit copy is logged is now true.
 
+## 2026-10-08 — A copy that peers keep rejecting is attempted three times, then dropped with one warning (owner decision)
+
+**Question I raised.** With acks, a copy a peer REFUSES is not counted as delivered, so it was held like any undelivered copy and retried on each
+new peer appearance until the 30 s hold expired: a persistent refusal (a clock mismatch) therefore warned again each time.
+**Decision (owner).** Retry, but cap it: **three attempts per item** (`syncengine.MaxRejectedAttempts`, a named constant, not a literal), then drop the item and
+log ONCE at WARN with the peer's reason. Reasoning: an item a peer has already refused is unlikely to be accepted on the fourth try, and warning again on every
+new peer appearance is noise rather than resilience.
+**Behaviour.** Only REFUSALS count; an unreachable peer is not an attempt, and the copy waits for it as before (bounded by the hold TTL). The count is per item, carried
+while the item is held, and a newer copy starts at zero. Attempt 1 is the immediate send, 2 and 3 are retries when a peer appears. The drop warning says
+`a copy was dropped: peers keep rejecting it` with the bytes, the attempt count, the last reason and the action (the sender had already logged each individual
+rejection with its hint). `SendFunc` now returns a `SendResult` (delivered, rejected, one reason) instead of a bare count.
+**Evidence.** Unit tests (exactly three sends, one warning, no fourth attempt after a peer appears, unreachable peers not counted, per-item counts; the unreachable test was
+strengthened after a mutant that counted unreachable first attempts survived) and a daemon-level test with three rejecting peers and a fourth accepting one, whose
+first message must be the NEXT copy. Mutants (all compiled): cap raised, rejections not carried across holds, unreachable attempts counted in the retry path and in the first
+attempt (the last found the weak test above).
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

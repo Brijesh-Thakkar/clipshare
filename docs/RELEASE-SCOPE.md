@@ -1,0 +1,93 @@
+# ClipShare v1.0.0: what it is, what it is not, and what must be true before the tag
+
+Written 2026-10-08 as a scoping document: nothing here is built by writing it. It is meant to be a **fixed, finishable list**. A new item
+may be added only by moving an existing one out, or by the owner saying so in `DECISIONS.md`.
+
+## 1. What v1.0.0 is
+
+A peer-to-peer clipboard synchroniser for machines on **one local network**, running **Linux under X11 (including XWayland)**, that
+shares **text and PNG images**, protected by a **shared password**, installed as a **systemd user service**.
+
+**In v1.0.0**
+
+| Area | Included |
+|---|---|
+| Platform | Linux, X11 and XWayland, via `xclip` for data and XFixes events for change detection (polling as fallback). Tested on Ubuntu with GNOME (Wayland session, XWayland clients) |
+| Content | Plain text (UTF-8) and PNG images, validated on send and receipt; items up to `max-payload-size` (default about 10 MB) |
+| Security | Shared password, Argon2id key derivation, AES-256-GCM with the header authenticated, replay protection, authenticated discovery, hostile-peer limits. Threat model: `docs/THREAT_MODEL.md` (every holder of the password is fully trusted) |
+| Protocol | Wire protocol **version 3** as specified in `docs/WIRE.md` (clip, ref/fetch/data for large items, ack). v1.0.0 **freezes** version 3: any incompatible change needs a new protocol version and a major release |
+| Behaviour | Newest-copy-wins conflict resolution, debounced pull for large items, acknowledgements, bounded retry of rejected copies, every discarded copy reported in the log |
+| Operations | systemd **user** unit (`Type=notify`, hardening directives), install script, YAML config + flags, `-password-file`, log lines as the only feedback channel |
+| Quality gates | Unit, e2e, fuzz, netns and systemd tests; falsifiability evidence for tests; `docs/` describing design, decisions, measurements |
+
+## 2. What v1.0.0 is not (post-v1, explicitly out)
+
+- Wayland **native** backend (`wl-clipboard`/protocol); XWayland only.
+- Android client.
+- **Noise_XX** pairing (per-device identity, revocation, forward secrecy).
+- **NFC** tap-to-pair.
+- Tray app / any GUI.
+- **IPC control channel** (`pkg/ipc` stays empty).
+- **macOS and Windows** backends.
+
+Also out, listed so nobody assumes them: compression (decision pending after the M4 measurement; if built it is a v1.x feature using the reserved flag
+bit, not part of this tag), HTML/rich text and file lists, IPv6 discovery, clipboard history, sync beyond one broadcast domain, packaging
+beyond a tarball (deb/rpm/AUR/snap), honouring password-manager "do not record" hints, a Windows/macOS cross-build that works.
+
+## 3. The checklist (every item must be DONE before the tag)
+
+Status as of 2026-10-08. "Owner" marks something only the repository owner can do.
+
+| # | Item | Status |
+|---|---|---|
+| 1 | **GATE A passed on two real machines**: `scripts/lan-test.sh` matrix (text, 1 MiB text, ~2 MB PNG via announce/fetch + INCR, inline PNGs, burst) with PASS on both machines and the `report` criteria met; includes the ack path (no WARN lines) | **OUTSTANDING** (no second machine; the script is ready and its one-host self-check passes) |
+| 2 | **Private vulnerability reporting enabled**, the `SECURITY.md` TODO resolved (fallback paragraph and "not confirmed" sentence deleted) | **OUTSTANDING** (owner: Settings, Code security) |
+| 3 | **README accurate against actual behaviour**: the flag/key/default table is test-enforced; the prose is not. A final line-by-line pass, in particular: the sandbox-directive claims (`ProtectSystem`, `ProtectHome` ... are silently ignored on Ubuntu with AppArmor user-namespace restrictions), supported desktops (only GNOME/Ubuntu tested), "What ClipShare tells you", security limits | **OUTSTANDING** (do last, after the other items change the README) |
+| 4 | **CONTRIBUTING.md and CODE_OF_CONDUCT.md present** (the engineering rules in `STATUS.md` section 5 are the source for CONTRIBUTING) | **OUTSTANDING** (neither file exists) |
+| 5 | **CI green, including `-race` and cross-compile**, on GitHub, on the tag commit. Needs: `CLIPSHARE_REQUIRE_*` jobs passing there (GTK, Xvfb, xclip installed); cross-compile job changed to the targets in scope (linux/amd64 and linux/arm64) instead of macOS; the netns job promoted from `continue-on-error` after one green run | **OUTSTANDING** (workflow written; branches after M2.6 never pushed, so no CI result for current code) |
+| 6 | **LICENSE present and linked correctly** (MIT, copyright 2026 Brijesh Thakkar; README badge and link) | **DONE** (re-check the year and holder on the tag commit) |
+| 7 | **All branches merged and pushed**: 11 stacked local branches; `main` is still at `240fd92` (`origin/main`); `origin` has branches only up to `feat/m2.6-weak-tests`; tags `m0`..`m3.6` and the M4 branch are local. Plan: fast-forward `main` to the final branch (history is linear), push `main` and all tags, delete merged branches | **OUTSTANDING** (owner reviews and pushes; nothing has ever been pushed from this work) |
+| 8 | **Third-party licence notices shipped** with any binary (`jezek/xgb` BSD-3, `golang.org/x/*` BSD-3, `gopkg.in/yaml.v3` MIT/Apache-2.0): a `THIRD_PARTY_NOTICES` file in the repo and the tarball | **OUTSTANDING** |
+| 9 | **`clipshare -version`** (version, commit, protocol version) and release build recipe: `CGO_ENABLED=0 go build -trimpath -ldflags "-X ..."`, tarballs for linux/amd64 and linux/arm64 with SHA-256 sums | **OUTSTANDING** (no version flag exists today) |
+| 10 | **Logout/login and reboot persistence** of the systemd user unit verified once on a real desktop session (manual checklist in the README) | **OUTSTANDING** (cannot be tested without ending the owner's session) |
+| 11 | **Release notes / CHANGELOG** for v1.0.0 stating scope (this document, sections 1 and 2), the wire version, and the known limits | **OUTSTANDING** |
+| 12 | **Final test pass on the tag commit**: `go test -race ./...` with `CLIPSHARE_REQUIRE_X11=1 CLIPSHARE_REQUIRE_GTK=1`, `go test -race -count=20 ./pkg/sync/...`, `systemd-test.sh`, `sudo scripts/netns-test.sh --negative-control` (owner), fuzz targets for at least an hour each | **OUTSTANDING** (each was last run on an earlier commit; the owner's netns run of 2026-10-04 predates the silent-failure work, the acks and the retry cap) |
+
+Two decisions that must be made before the tag because they cannot be undone after it (they are API, not code):
+
+| # | Decision | Recommendation |
+|---|---|---|
+| D1 | The deprecated `-password` flag (secret visible in `ps` and shell history) | Remove it for 1.0: the cheapest moment to delete an insecure flag is before anyone depends on it. Config validation already refuses a password in YAML |
+| D2 | Compression: build it for 1.0 or declare it v1.x | See the M4 measurement in `MEASUREMENTS.md` section 6 and `DECISIONS.md`; the default if undecided is **post-v1** |
+
+## 4. Deferred findings: which ones block the tag
+
+Reviewed against `DECISIONS.md` ("Deferred findings") and `STATUS.md` section 3.
+
+**Blocking**
+
+- **B1: beacon send failures are silent** (`sendBeacon` returns on resolve/send errors with no log). A daemon whose broadcast address is wrong, or
+  whose network was down at start, runs and syncs with nobody and says nothing. This is exactly the class the owner ruled a bug in M3.6 ("silent failures are bugs") and
+  it is the first thing a new user will hit. Fix: log a throttled WARN with the error and the address (small, testable at daemon level). *Why it blocks:* a v1
+  whose first-run failure mode is silence contradicts its own stated principle.
+- **Gate A (item 1)** blocks by definition: every claim about two machines, including M3.6's acks, was only ever exercised on loopback, in namespaces and with fake peers.
+
+**Block only if the owner does not accept the stated alternative**
+
+- **-password flag (D1)**: remove, or keep deprecated forever; either is fine, "decide later" is not.
+- **Logout/login persistence (item 10)**: the systemd integration is in scope, and "starts at login and survives logout/login" is its main promise. Verify it; or say in the README that it is unverified.
+- **Mount-namespace sandbox directives silently ignored on this class of system**: not a code bug; blocks only through README accuracy (item 3): the README must not claim them enforced everywhere.
+
+**Do not block** (documented limits of the shared-password model or small known gaps; listed in the README or `THREAT_MODEL.md` and accepted)
+
+- No per-device identity, revocation or forward secrecy (the reason Noise_XX is post-v1); weak passwords are weak (Argon2id with a fixed salt).
+- Replay window after a receiver restart (under 60 s); clock skew over 60 s breaks sync (now reported, not silent).
+- 30 s hold TTL is a judgement call; one lost copy possible if an own write never produces its selection event within 3 s; GTK rewriting CR/LF; passwords copied from a password manager are synced.
+- Watchdog (`WATCHDOG=1`) and refreshing `STATUS=`; coverage upload; arm64 test matrix; other desktops and compositors (documented as untested).
+- `clipshared/` empty directory and similar working-tree leftovers (delete before the tag).
+
+## 5. Order of work from here (suggested)
+
+1. B1 (small, in code). 2. D1 and D2 decisions. 3. CONTRIBUTING, CODE_OF_CONDUCT, THIRD_PARTY_NOTICES, `-version`, CHANGELOG. 4. Owner merges and pushes; CI goes green on GitHub
+(cross-compile targets fixed, netns promoted). 5. Owner: private vulnerability reporting; Gate A on two machines; logout/login check. 6. README final pass. 7. Final test pass on the
+tag commit, then tag.

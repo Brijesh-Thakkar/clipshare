@@ -45,7 +45,7 @@ every machine that shares your password. Peers are fully trusted (see the securi
 
 ClipShare uses a **shared password**. Every device knows the same password;
 there are no per-device identities. See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)
-for the full picture and [`SECURITY.md`](SECURITY.md) to report a vulnerability.
+for the full picture and [`SECURITY.md`](SECURITY.md) to report a vulnerability. To contribute, read [`CONTRIBUTING.md`](CONTRIBUTING.md); everyone taking part is bound by the [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
 **What it does:**
 

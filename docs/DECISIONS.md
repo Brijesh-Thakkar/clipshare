@@ -1614,6 +1614,17 @@ BSD and MIT licences require their notices to accompany binary redistribution. T
 real dependency set: a missing section, a licence that is not verbatim (for example after a version bump), or a section for something no longer linked fails the build. Shown by deleting a section, adding a stale one and editing licence text.
 **go.mod.** While doing this, `go mod tidy` showed `github.com/jezek/xgb` still marked `// indirect` from when it was added by `go get`, although `pkg/clipboard/x11` imports it directly. Fixed (it is a direct requirement); no version changed.
 
+## 2026-10-08 — v1.0.0 prep: CONTRIBUTING.md and CODE_OF_CONDUCT.md
+
+**CONTRIBUTING.md** is built from the standing rules in `STATUS.md` section 5, rewritten for a human contributor: build and test commands (with the packages the e2e tests need and the `CLIPSHARE_REQUIRE_*` switches that turn a skip into a
+failure), the ten rules that each come from a bug we had (no content in logs, no invented crypto, hostile peers, silent failures are bugs, cross-process proof, no absence-after-sleep, mutants that compile and fail by name, dependencies,
+"unverified" instead of green), commit conventions, and the pull request process (branch from an up-to-date `main`, one topic per PR, never push to `main`, CI green, say what you could not verify, protocol changes need a compatibility
+argument). The AI-session rule "never push" is deliberately not copied: it is a rule between the owner and an assistant, not for contributors.
+**CODE_OF_CONDUCT.md** is Contributor Covenant 2.1. Two things for the owner (also in RELEASE-SCOPE item 4): I reproduced the standard text from knowledge because there is no network access here, so it must be diffed against the official file before the tag;
+and the template's enforcement contact is a placeholder I did not fill with your email address (publishing it was not mine to decide), so it names GitHub's private reporting form and the maintainer's profile instead.
+**Test.** `cmd/clipshare/docs_test.go` requires both files, the Covenant's required sections and no leftover placeholder, requires the README to mention CONTRIBUTING, the Code of Conduct, SECURITY, LICENSE and THIRD_PARTY_LICENSES, and checks that every
+`scripts/`, `deployments/systemd/`, `docs/` and `benchmarks/` path named in CONTRIBUTING.md and README.md exists. Shown by naming a script that does not exist and by restoring the template placeholder.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

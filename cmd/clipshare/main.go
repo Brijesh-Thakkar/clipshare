@@ -201,7 +201,10 @@ func main() {
 		newSender(pulls.seal, newDeliver(cph)),
 		syncengine.DefaultHoldTTL,
 	)
-	registry.SetOnNewPeer(func(discovery.Peer) { dispatcher.PeerAppeared() })
+	registry.SetOnNewPeer(func(p discovery.Peer) {
+		slog.Debug("a peer appeared", "peer", p.Addr)
+		dispatcher.PeerAppeared()
+	})
 	registry.SetOnIncompatible(newIncompatibleBeaconLogger(time.Minute))
 	registry.SetOnUnusable(newUnusableBeaconLogger(5 * time.Minute))
 	registry.SetOnSendError(newBeaconSendErrorLogger(5 * time.Minute))

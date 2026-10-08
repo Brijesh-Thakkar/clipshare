@@ -26,6 +26,7 @@ something went wrong. A copy that is not synced is reported, never dropped in si
 
 | You see | Meaning |
 |---|---|
+| `the clipboard already held something when the daemon started; it is not synced...` (INFO) | Only copies made **after** ClipShare started are synced. Whatever was on the clipboard at that moment (possibly hours old) stays where it is; copy it again if you want it sent. |
 | `no peer is reachable yet; holding the copy...` | Your copy is waiting for another machine to appear (up to 30 s). |
 | `a copy was not delivered: no peer appeared in time` (WARN) | The held copy expired: it reached nobody. Check the other machine is running, on this network, with the same password. |
 | `a copy was not synced: it is larger than the size limit` (WARN) | Over `-max-payload-size` (default about 10 MB; a 4K screenshot can exceed it). |

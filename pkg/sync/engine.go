@@ -149,6 +149,11 @@ type Engine struct {
 	// watcher can be stepped deterministically instead of with sleeps.
 	newTicker func(time.Duration) (ticks <-chan time.Time, stop func())
 
+	// started is closed once the watcher has recorded what the clipboard held at startup (see recordStartupContent): from then on,
+	// anything that appears on the clipboard is a copy made after the daemon started. Tests wait on it instead of sleeping.
+	started     chan struct{}
+	startedOnce sync.Once
+
 	mu          sync.Mutex
 	lastHash    [32]byte
 	hasLastHash bool
@@ -194,6 +199,7 @@ func NewEngine(
 		prefer:    []clipboard.Format{clipboard.FormatPNG, clipboard.FormatText},
 		useEvents: true,
 		now:       time.Now,
+		started:   make(chan struct{}),
 	}
 }
 
@@ -314,24 +320,53 @@ func (e *Engine) StartWatcher(
 		return errors.New("onLocalChange must not be nil")
 	}
 
+	fellBack := false // events ran and ended: the startup content was recorded then, and a copy made since is a real one
+
 	if n, ok := e.board.(clipboard.Notifier); ok && e.useEvents {
 		changes, err := n.Changes(ctx)
 		if err != nil {
 			slog.Warn("clipboard change events unavailable; polling instead", "err", err)
 		} else {
 			slog.Info("watching the clipboard for changes", "mode", "events")
+			e.recordStartupContent(ctx) // after subscribing: a copy made from here on is an event
 
 			if done := e.watchEvents(ctx, changes, onLocalChange); done {
 				return nil
 			}
 
 			slog.Warn("clipboard change events ended; polling instead")
+
+			fellBack = true
 		}
 	}
 
 	slog.Info("watching the clipboard for changes", "mode", "polling", "interval", e.interval.String())
 
+	if !fellBack {
+		e.recordStartupContent(ctx)
+	}
+
 	return e.poll(ctx, onLocalChange)
+}
+
+// recordStartupContent notes what the clipboard already holds when the watcher starts, WITHOUT reporting it. Only copies made after
+// the daemon started are synced: the content may be hours old (a password copied this morning) and the user did not ask for it to
+// travel. Polling compares against this hash, so it does not report the item on its first tick; event mode needs no state, since it
+// reports only on an event. Nothing is read, and nothing logged, if the clipboard is empty or unreadable. The content is never logged.
+func (e *Engine) recordStartupContent(ctx context.Context) {
+	defer e.startedOnce.Do(func() { close(e.started) })
+
+	item, err := e.readCurrent(ctx)
+	if err != nil {
+		return
+	}
+
+	e.mu.Lock()
+	e.lastHash, e.hasLastHash = hashItem(item), true
+	e.mu.Unlock()
+
+	slog.Info("the clipboard already held something when the daemon started; it is not synced, only copies made from now on are",
+		"format", string(item.Format), "bytes", len(item.Data))
 }
 
 // watchEvents reports clipboard changes as they happen. It returns true if ctx ended, false if the
@@ -341,9 +376,6 @@ func (e *Engine) watchEvents(
 	changes <-chan clipboard.Change,
 	onLocalChange func(item clipboard.Item, meta Meta),
 ) (ctxDone bool) {
-	// Whatever is on the clipboard when we start is processed once, as polling's first tick did.
-	e.handleEvent(ctx, onLocalChange)
-
 	for {
 		select {
 		case <-ctx.Done():

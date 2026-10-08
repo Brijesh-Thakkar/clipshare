@@ -41,7 +41,6 @@ func (g *gatedBoard) Read(ctx context.Context, f clipboard.Format) (clipboard.It
 // item was then skipped as older.
 func TestAReadThatRacedWithARemoteApplyIsNotReportedAsALocalCopy(t *testing.T) {
 	board := newGatedBoard()
-	_ = board.Write(context.Background(), txt("token"))
 
 	e := NewEngine(board, time.Millisecond)
 	e.SetEvents(false)
@@ -50,6 +49,8 @@ func TestAReadThatRacedWithARemoteApplyIsNotReportedAsALocalCopy(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tk, rec, _ := startWatcher(t, e, ctx)
+	awaitStarted(t, e)
+	_ = board.Write(context.Background(), txt("token")) // a copy made after startup
 
 	tk.tick(t) // the watcher starts reading "token" and is held inside Read
 	<-board.reading
@@ -84,11 +85,12 @@ func TestAnEventReadThatRacedWithARemoteApplyIsNotReportedAsALocalCopy(t *testin
 	e.SetEvents(true)
 	e.SetIdentity([8]byte{1})
 
-	// The clipboard holds "token" when the watcher starts; its first read (events mode processes what is already
-	// there, as polling's first tick did) is held inside Read.
-	_ = g.Write(context.Background(), txt("token"))
+	// A copy of "token" is made after the watcher started; the read for its event is held inside Read.
 	rec, stop := start(t, e)
 	defer stop()
+	awaitStarted(t, e)
+	_ = g.Write(context.Background(), txt("token"))
+	go func() { g.events <- clipboard.Change{Token: "token"} }()
 	<-g.reading
 
 	if res, err := e.ApplyRemote(context.Background(), txt("big remote item"), [8]byte{2}, Meta{CopiedAt: e.now().Add(time.Second)}); err != nil || res != Applied {

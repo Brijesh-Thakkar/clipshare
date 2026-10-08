@@ -132,6 +132,17 @@ func startWatcher(t *testing.T, engine *Engine, ctx context.Context) (tk *manual
 	return tk, rec, d
 }
 
+// awaitStarted returns once the watcher has recorded what the clipboard held at startup. Whatever appears after this is a copy made
+// after the daemon started, which is what the engine syncs; whatever was there before is not.
+func awaitStarted(t *testing.T, e *Engine) {
+	t.Helper()
+	select {
+	case <-e.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the watcher never finished starting")
+	}
+}
+
 // stopWatcher cancels the watcher and requires a clean, prompt exit.
 func stopWatcher(t *testing.T, cancel context.CancelFunc, done <-chan error) {
 	t.Helper()
@@ -202,22 +213,23 @@ func (f *flakyClipboard) Write(context.Context, clipboard.Item) error { return n
 func TestStartWatcherDetectsLocalChange(t *testing.T) {
 	board := &fakeClipboard{}
 
-	if err := board.Write(
-		context.Background(),
-		clipboard.Item{Data: []byte("initial"), Format: clipboard.FormatText},
-	); err != nil {
-		t.Fatalf("failed to initialize fake clipboard: %v", err)
-	}
-
 	engine := NewEngine(board, 10*time.Millisecond)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	tk, received, done := startWatcher(t, engine, ctx)
+	awaitStarted(t, engine)
+
+	if err := board.Write(
+		ctx,
+		clipboard.Item{Data: []byte("initial"), Format: clipboard.FormatText},
+	); err != nil {
+		t.Fatalf("failed to initialize fake clipboard: %v", err)
+	}
 
 	tk.tick(t)
-	got := mustReceive(t, received, "initial clipboard content")
+	got := mustReceive(t, received, "first clipboard content")
 
 	if got.Format != clipboard.FormatText {
 		t.Fatalf("format mismatch: got %q, want %q", got.Format, clipboard.FormatText)
@@ -238,25 +250,54 @@ func TestStartWatcherDetectsLocalChange(t *testing.T) {
 	stopWatcher(t, cancel, done)
 }
 
-func TestStartWatcherIgnoresDuplicateContent(t *testing.T) {
+// What the clipboard held when the daemon started is NOT a copy: it may be hours old. Polling must not report it on its first
+// tick or any later one, and must still report the next real copy.
+func TestPollingDoesNotReportWhatTheClipboardHeldAtStartup(t *testing.T) {
 	board := &fakeClipboard{}
+	if err := board.Write(context.Background(), text("copied this morning")); err != nil {
+		t.Fatal(err)
+	}
+	engine := NewEngine(board, 10*time.Millisecond)
 
-	initial := clipboard.Item{Data: []byte("same-content"), Format: clipboard.FormatText}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tk, received, done := startWatcher(t, engine, ctx)
+	awaitStarted(t, engine)
 
-	if err := board.Write(context.Background(), initial); err != nil {
-		t.Fatalf("failed to initialize fake clipboard: %v", err)
+	for i := 0; i < 3; i++ {
+		tk.tick(t) // each returns only once the previous tick was fully processed
+	}
+	if n := len(received); n != 0 {
+		t.Fatalf("the clipboard's startup content was reported %d time(s)", n)
 	}
 
+	_ = board.Write(ctx, text("copied just now"))
+	tk.tick(t)
+	if got := mustReceive(t, received, "a copy made after startup"); string(got.Data) != "copied just now" {
+		t.Fatalf("got %q", got.Data)
+	}
+
+	stopWatcher(t, cancel, done)
+}
+
+func TestStartWatcherIgnoresDuplicateContent(t *testing.T) {
+	board := &fakeClipboard{}
 	engine := NewEngine(board, 10*time.Millisecond)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	tk, received, done := startWatcher(t, engine, ctx)
+	awaitStarted(t, engine)
+
+	initial := clipboard.Item{Data: []byte("same-content"), Format: clipboard.FormatText}
+	if err := board.Write(ctx, initial); err != nil {
+		t.Fatalf("failed to initialize fake clipboard: %v", err)
+	}
 
 	// The first observation is delivered.
 	tk.tick(t)
-	if got := mustReceive(t, received, "initial clipboard content"); !bytes.Equal(got.Data, initial.Data) {
+	if got := mustReceive(t, received, "first clipboard content"); !bytes.Equal(got.Data, initial.Data) {
 		t.Fatalf("unexpected data: got %q, want %q", got.Data, initial.Data)
 	}
 
@@ -471,10 +512,9 @@ func TestStartWatcherStopsWhenCancelledInsideRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	tk, _, done := startWatcher(t, engine, ctx)
+	_, _, done := startWatcher(t, engine, ctx)
 
-	tk.tick(t)
-	<-board.entered // the watcher is now blocked inside Read
+	<-board.entered // the watcher is now blocked inside Read (the one that records what the clipboard held at startup)
 
 	stopWatcher(t, cancel, done)
 }
@@ -483,7 +523,7 @@ func TestStartWatcherStopsWhenCancelledInsideRead(t *testing.T) {
 // and the item is then delivered.
 func TestStartWatcherSurvivesTransientReadErrors(t *testing.T) {
 	board := &flakyClipboard{
-		failures: 2,
+		failures: 3, // the startup read takes the first
 		item:     clipboard.Item{Data: []byte("recovered"), Format: clipboard.FormatText},
 	}
 	engine := NewEngine(board, time.Hour)
@@ -492,6 +532,7 @@ func TestStartWatcherSurvivesTransientReadErrors(t *testing.T) {
 	defer cancel()
 
 	tk, received, done := startWatcher(t, engine, ctx)
+	awaitStarted(t, engine)
 
 	tk.tick(t) // fails
 	tk.tick(t) // fails
@@ -531,6 +572,7 @@ func TestEngineIsFormatAgnostic(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tk, received, done := startWatcher(t, engine, ctx)
+	awaitStarted(t, engine)
 
 	png := clipboard.Item{Data: []byte("\x89PNG-bytes"), Format: clipboard.FormatPNG}
 	if err := board.Write(ctx, png); err != nil {

@@ -456,3 +456,7 @@ clipshare/
 ## License
 
 Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for more information.
+
+A ClipShare binary is statically linked and contains third-party code (the Go runtime and standard library, `golang.org/x/crypto`, `golang.org/x/sys`, `gopkg.in/yaml.v3` and the X11 protocol
+client `github.com/jezek/xgb`), each under its own licence. Their licence texts are in [`THIRD_PARTY_LICENSES`](THIRD_PARTY_LICENSES), which ships in the repository and in every release tarball and is
+checked against the real dependency set by a test (`scripts/gen-third-party.sh` regenerates it; it refuses a dependency it has no licence entry for).

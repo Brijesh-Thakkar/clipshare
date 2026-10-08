@@ -1604,6 +1604,16 @@ must speak the same one). Version, commit and date are stamped at build time wit
 flag table: it takes the `-X` variable names FROM THE README, builds the daemon with that shape, and requires the values in `-version`, because the linker silently ignores a `-X` for a variable that does not exist, so a rename in the
 code would otherwise leave every release reporting `dev`. Mutants (compiled, failed): a README variable misspelled; the date ignored by `versionString`.
 
+## 2026-10-08 — v1.0.0 prep: third-party licence notices ship as THIRD_PARTY_LICENSES
+
+**What ships.** A single file, `THIRD_PARTY_LICENSES`, in the repository root and (via `scripts/build-release.sh`) in every release tarball. A Go binary is statically linked, so it contains the code of every module it is built from, and the
+BSD and MIT licences require their notices to accompany binary redistribution. The file holds, for each module the daemon is actually built from (`go list -deps`, not just `go.mod`), the SPDX identifier, why it is used, and the module's LICENSE
+(and NOTICE, for `gopkg.in/yaml.v3`, which is MIT plus Apache-2.0 portions) verbatim from the module cache: `github.com/jezek/xgb` v1.3.1 (BSD-3-Clause, the X11 client chosen in M3), `golang.org/x/crypto` v0.45.0 and `golang.org/x/sys` v0.38.0
+(BSD-3-Clause), `gopkg.in/yaml.v3` v3.0.1. The Go runtime and standard library (also BSD-3-Clause, same text as x/crypto's) are credited in their own section. Test-only modules are not linked and not listed.
+**Keeping it true.** `scripts/gen-third-party.sh` generates the file and REFUSES a dependency it has no table entry for, so a new dependency must be read by a person before it ships. `cmd/clipshare/licenses_test.go` compares the committed file with the
+real dependency set: a missing section, a licence that is not verbatim (for example after a version bump), or a section for something no longer linked fails the build. Shown by deleting a section, adding a stale one and editing licence text.
+**go.mod.** While doing this, `go mod tidy` showed `github.com/jezek/xgb` still marked `// indirect` from when it was added by `go get`, although `pkg/clipboard/x11` imports it directly. Fixed (it is a direct requirement); no version changed.
+
 ## Deferred findings
 
 - ~~**CRITICAL (M1):** unsalted SHA-256 key, no AAD, no replay protection, unauthenticated

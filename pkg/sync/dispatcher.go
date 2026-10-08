@@ -20,7 +20,7 @@ const DefaultHoldTTL = 30 * time.Second
 // SendFunc delivers item to peers and returns how many deliveries succeeded.
 // It is responsible for encrypting at send time (so the message timestamp is
 // fresh) and must respect ctx.
-type SendFunc func(ctx context.Context, peers []string, item clipboard.Item) (delivered int)
+type SendFunc func(ctx context.Context, peers []string, item clipboard.Item, meta Meta) (delivered int)
 
 // Dispatcher decides when a local clipboard item is sent.
 //
@@ -48,7 +48,8 @@ type Dispatcher struct {
 
 type heldItem struct {
 	item clipboard.Item
-	at   time.Time
+	meta Meta      // when it was COPIED: a held item is sent later, but keeps its copy time
+	at   time.Time // when it started being held (for the TTL)
 }
 
 // NewDispatcher returns a Dispatcher. peers lists the currently known peer
@@ -66,21 +67,21 @@ func NewDispatcher(peers func() []string, send SendFunc, ttl time.Duration) *Dis
 
 // OnLocalChange handles a new local clipboard item: send it now if any peer is
 // known, otherwise (or if nobody could be reached) hold it for later.
-func (d *Dispatcher) OnLocalChange(ctx context.Context, item clipboard.Item) {
+func (d *Dispatcher) OnLocalChange(ctx context.Context, item clipboard.Item, meta Meta) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	// A new copy supersedes whatever was being held.
 	d.held = nil
 
-	d.attempt(ctx, item, d.now())
+	d.attempt(ctx, item, meta, d.now())
 }
 
 // attempt sends item or holds it. d.mu must be held.
-func (d *Dispatcher) attempt(ctx context.Context, item clipboard.Item, copiedAt time.Time) {
+func (d *Dispatcher) attempt(ctx context.Context, item clipboard.Item, meta Meta, heldAt time.Time) {
 	peers := d.peers()
 
-	if len(peers) > 0 && d.send(ctx, peers, item) > 0 {
+	if len(peers) > 0 && d.send(ctx, peers, item, meta) > 0 {
 		return
 	}
 
@@ -88,7 +89,8 @@ func (d *Dispatcher) attempt(ctx context.Context, item clipboard.Item, copiedAt 
 	// may reuse its buffer) and wait for a peer to appear.
 	d.held = &heldItem{
 		item: clipboard.Item{Data: append([]byte(nil), item.Data...), Format: item.Format},
-		at:   copiedAt,
+		meta: meta,
+		at:   heldAt,
 	}
 	slog.Debug("holding clipboard item until a peer is reachable",
 		"bytes", len(item.Data), "peers_known", len(peers), "ttl", d.ttl)
@@ -138,7 +140,7 @@ func (d *Dispatcher) Flush(ctx context.Context) bool {
 		return false
 	}
 
-	if d.send(ctx, peers, h.item) == 0 {
+	if d.send(ctx, peers, h.item, h.meta) == 0 {
 		return false // keep holding; the next new peer retries
 	}
 

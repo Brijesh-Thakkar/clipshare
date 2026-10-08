@@ -11,6 +11,7 @@ import (
 	"time"
 
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 )
 
 var cheapParams = clipcrypto.Params{Time: 1, MemoryKiB: 64, Threads: 1}
@@ -24,8 +25,18 @@ func authFor(t *testing.T, password string) *clipcrypto.BeaconAuth {
 	return c.BeaconAuth()
 }
 
+// legacyAuthFor plays a pre-v3 peer: it signs with the previous version's beacon key.
+func legacyAuthFor(t *testing.T, password string) *clipcrypto.BeaconAuth {
+	t.Helper()
+	c, err := clipcrypto.NewCipherWithParams(password, cheapParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.LegacyBeaconAuth()
+}
+
 func signed(a Authenticator, id, addr string, ts time.Time) Beacon {
-	b := Beacon{ID: id, Addr: addr, TS: ts.Unix()}
+	b := Beacon{ID: id, Addr: addr, TS: ts.Unix(), Proto: int(protocol.Version)}
 	b.MAC = hex.EncodeToString(a.Sign(b.signingInput()))
 	return b
 }

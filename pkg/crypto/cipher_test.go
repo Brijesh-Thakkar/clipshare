@@ -2,10 +2,7 @@ package crypto
 
 import (
 	"bytes"
-	"crypto/hkdf"
-	"crypto/sha256"
 	"errors"
-	"golang.org/x/crypto/argon2"
 	"sync"
 	"testing"
 )
@@ -182,15 +179,6 @@ func TestSamePasswordSameKeyAcrossInstances(t *testing.T) {
 	}
 }
 
-func TestDecryptRejectsUnknownVersion(t *testing.T) {
-	c := newTestCipher(t, "pw")
-	msg, _ := c.Encrypt([]byte("hello"), testSender, testFormat)
-	msg[0] = 0x01
-	if _, _, err := c.Decrypt(msg, testFormat); !errors.Is(err, ErrUnsupportedVersion) {
-		t.Fatalf("got %v, want ErrUnsupportedVersion", err)
-	}
-}
-
 func TestEmptyPasswordRejected(t *testing.T) {
 	if _, err := NewCipherWithParams("", testParams); err == nil {
 		t.Fatal("empty password must be rejected")
@@ -245,20 +233,6 @@ func TestDecryptReturnsAuthenticatedSender(t *testing.T) {
 	}
 }
 
-func TestAADDistinguishesFieldBoundaries(t *testing.T) {
-	// Length-prefixing the format prevents ambiguity between fields.
-	a := aad(Version, SenderID{1}, 0, "ab")
-	b := aad(Version, SenderID{1}, 0, "a")
-	if string(a) == string(b) {
-		t.Fatal("distinct headers produced identical AAD")
-	}
-}
-
-// TestNoncesAreUniqueAcrossConcurrentSenders exercises the property the
-// design relies on: many independent senders sharing one key must never
-// reuse a (key, nonce) pair. Random 96-bit nonces make a collision
-// astronomically unlikely (see docs/DECISIONS.md, M1.4); this test would
-// catch a regression to a low-entropy or counter-from-zero nonce scheme.
 func TestNoncesAreUniqueAcrossConcurrentSenders(t *testing.T) {
 	const senders, perSender = 8, 5000
 
@@ -284,7 +258,7 @@ func TestNoncesAreUniqueAcrossConcurrentSenders(t *testing.T) {
 					return
 				}
 				var k key
-				copy(k[:], msg[headerLen:headerLen+nonceLen])
+				copy(k[:], msg[offNonce:offNonce+nonceLen])
 				local = append(local, k)
 			}
 			mu.Lock()
@@ -303,7 +277,7 @@ func TestNoncesAreUniqueAcrossConcurrentSenders(t *testing.T) {
 func TestNonceIsNotAllZero(t *testing.T) {
 	c := newTestCipher(t, "pw")
 	msg, _ := c.Encrypt([]byte("x"), testSender, testFormat)
-	if bytes.Equal(msg[headerLen:headerLen+nonceLen], make([]byte, nonceLen)) {
+	if bytes.Equal(msg[offNonce:offNonce+nonceLen], make([]byte, nonceLen)) {
 		t.Fatal("nonce is all zero")
 	}
 }
@@ -327,18 +301,5 @@ func TestBeaconAuthSignVerify(t *testing.T) {
 	}
 	if b.Verify(msg, nil) || b.Verify(msg, mac[:10]) {
 		t.Fatal("missing/truncated mac verified")
-	}
-}
-
-func TestBeaconKeyIsSeparateFromMessageKey(t *testing.T) {
-	c := newTestCipher(t, "pw")
-	if bytes.Equal(c.beaconKey, make([]byte, len(c.beaconKey))) {
-		t.Fatal("beacon key is zero")
-	}
-	// Domain separation: a MAC over a message must not double as anything
-	// usable under the message-encryption key. Sanity: keys differ.
-	msgKey, _ := hkdf.Key(sha256.New, argon2.IDKey([]byte("pw"), kdfSalt, testParams.Time, testParams.MemoryKiB, testParams.Threads, kdfKeyLen), nil, infoMsgKey, kdfKeyLen)
-	if bytes.Equal(msgKey, c.beaconKey) {
-		t.Fatal("beacon key equals message key")
 	}
 }

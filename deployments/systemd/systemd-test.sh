@@ -119,14 +119,18 @@ ucmd daemon-reload
 cat > "$TMP/fakebin/xclip" <<'EOF'
 #!/bin/sh
 case "$*" in
+  *TARGETS*) [ -s "$FAKE_CLIP_FILE" ] || exit 1; echo UTF8_STRING ;;
   *" -o"*) [ -s "$FAKE_CLIP_FILE" ] || exit 1; cat "$FAKE_CLIP_FILE" ;;
   *" -i"*) cat > "$FAKE_CLIP_FILE.tmp" && mv "$FAKE_CLIP_FILE.tmp" "$FAKE_CLIP_FILE" ;;
 esac
 EOF
 chmod +x "$TMP/fakebin/xclip"; : > "$TMP/peer-clip"
-env "PATH=$TMP/fakebin:$PATH" "FAKE_CLIP_FILE=$TMP/peer-clip" \
+# The peer's "clipboard" is a file behind a fake xclip, so it must POLL (-clipboard-backend xclip): in
+# the default event mode it would subscribe to whatever X server $DISPLAY names (here the session's REAL one)
+# and never notice the file change. DISPLAY=:fake guarantees it cannot reach a real display.
+env "PATH=$TMP/fakebin:$PATH" "FAKE_CLIP_FILE=$TMP/peer-clip" "DISPLAY=:fake" \
   "$BIN" -listen "127.0.0.1:${PEER_TCP}" -bcast-listen "127.0.0.1:${PEER_UDP}" -bcast "127.0.0.1:${SVC_UDP}" \
-  -password-file "$TMP/password" -interval 200ms -log-level debug >"$TMP/peer.log" 2>&1 &
+  -password-file "$TMP/password" -interval 200ms -clipboard-backend xclip -log-level debug >"$TMP/peer.log" 2>&1 &
 PEER_PID=$!
 
 exchange_both_ways() { # <label>

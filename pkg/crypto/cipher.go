@@ -13,26 +13,17 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
-	"math"
 	"time"
 
 	"golang.org/x/crypto/argon2"
 )
 
-// Version is the envelope version byte. v1 (no version byte, SHA-256 key)
-// is intentionally NOT supported: it is cryptographically weak.
-const Version byte = 0x02
-
 var (
 	ErrCiphertextTooShort = errors.New("ciphertext too short")
 	ErrInvalidPassword    = errors.New("invalid password or corrupted message")
-	ErrUnsupportedVersion = errors.New("unsupported message version (peer may be running an older, incompatible clipshare)")
 )
 
 // Params are the Argon2id cost parameters.
@@ -58,22 +49,71 @@ var DefaultParams = Params{Time: 3, MemoryKiB: 64 * 1024, Threads: 4}
 // but the real defence is a long random password. See docs/DECISIONS.md.
 var kdfSalt = []byte("clipshare/v2/argon2id/psk-salt")
 
+// KeyVersion is the protocol version the derived keys belong to. It is part of EVERY
+// HKDF label, so keys of different protocol versions are cryptographically independent
+// even though they come from the same password and the same Argon2id master key.
+//
+// It must equal protocol.Version (a test in pkg/wire enforces that), and any future
+// wire-format bump must bump it. Never reuse a label across versions: with a shared key,
+// whether a message from one version can be accepted by another would depend on the two
+// versions' associated-data layouts never colliding, a fragile argument that this makes
+// unnecessary. See docs/DECISIONS.md ("HKDF labels are version-bound").
+const KeyVersion = 3
+
+// keyInfo builds the HKDF info string for a key purpose under a protocol version.
+func keyInfo(purpose string, version int) string {
+	return fmt.Sprintf("clipshare v%d %s", version, purpose)
+}
+
 const (
-	kdfKeyLen     = 32
-	infoMsgKey    = "clipshare v2 message key"
-	infoBeaconKey = "clipshare v2 beacon auth key"
-	nonceLen      = 12
+	kdfKeyLen = 32
+	nonceLen  = 12
+
+	purposeMessage = "message key"
+	purposeBeacon  = "beacon auth key"
+
+	// legacyKeyVersion is the last protocol version whose beacons we still need to
+	// RECOGNISE (not accept). Its beacon key exists only to authenticate "an older peer is
+	// on this network" reports; no legacy MESSAGE key is derived at all, so nothing a
+	// pre-v3 peer sends can ever be opened.
+	legacyKeyVersion = 2
 )
+
+// derivedKeys are the keys obtained from one Argon2id master key.
+type derivedKeys struct {
+	message      []byte // current version: encrypts and authenticates clipboard messages
+	beacon       []byte // current version: signs discovery beacons
+	legacyBeacon []byte // previous version: verifies (never signs) old-peer beacons, recognition only
+}
+
+// deriveKeys expands master into independent, purpose- and version-bound keys.
+func deriveKeys(master []byte) (derivedKeys, error) {
+	var k derivedKeys
+	var err error
+
+	if k.message, err = hkdf.Key(sha256.New, master, nil, keyInfo(purposeMessage, KeyVersion), kdfKeyLen); err != nil {
+		return k, fmt.Errorf("derive message key: %w", err)
+	}
+	if k.beacon, err = hkdf.Key(sha256.New, master, nil, keyInfo(purposeBeacon, KeyVersion), kdfKeyLen); err != nil {
+		return k, fmt.Errorf("derive beacon key: %w", err)
+	}
+	if k.legacyBeacon, err = hkdf.Key(sha256.New, master, nil, keyInfo(purposeBeacon, legacyKeyVersion), kdfKeyLen); err != nil {
+		return k, fmt.Errorf("derive legacy beacon key: %w", err)
+	}
+
+	return k, nil
+}
 
 // Cipher seals and opens messages. It is safe for concurrent use.
 //
 // Decrypt also enforces replay protection, so a Cipher used to receive
 // carries state (the seen-message cache). Use one Cipher per process.
 type Cipher struct {
-	aead      cipher.AEAD
-	beaconKey []byte
-	now       func() time.Time
-	replay    *replayGuard
+	aead            cipher.AEAD
+	beaconKey       []byte
+	legacyBeaconKey []byte
+	now             func() time.Time
+	replay          *replayGuard
 }
 
 // Option customises a Cipher.
@@ -120,17 +160,12 @@ func NewCipherWithParams(password string, p Params, opts ...Option) (*Cipher, er
 
 	master := argon2.IDKey([]byte(password), kdfSalt, p.Time, p.MemoryKiB, p.Threads, kdfKeyLen)
 
-	msgKey, err := hkdf.Key(sha256.New, master, nil, infoMsgKey, kdfKeyLen)
+	keys, err := deriveKeys(master)
 	if err != nil {
-		return nil, fmt.Errorf("derive message key: %w", err)
+		return nil, err
 	}
 
-	beaconKey, err := hkdf.Key(sha256.New, master, nil, infoBeaconKey, kdfKeyLen)
-	if err != nil {
-		return nil, fmt.Errorf("derive beacon key: %w", err)
-	}
-
-	block, err := aes.NewCipher(msgKey)
+	block, err := aes.NewCipher(keys.message)
 	if err != nil {
 		return nil, fmt.Errorf("init aes: %w", err)
 	}
@@ -139,86 +174,18 @@ func NewCipherWithParams(password string, p Params, opts ...Option) (*Cipher, er
 		return nil, fmt.Errorf("init gcm: %w", err)
 	}
 
-	return &Cipher{aead: aead, beaconKey: beaconKey, now: o.now, replay: newReplayGuard(o.skew, o.max)}, nil
+	return &Cipher{
+		aead:            aead,
+		beaconKey:       keys.beacon,
+		legacyBeaconKey: keys.legacyBeacon,
+		now:             o.now,
+		replay:          newReplayGuard(o.skew, o.max),
+	}, nil
 }
 
-// SenderID identifies the sending node inside an envelope.
+// SenderID identifies the sending node inside a sealed body.
 //
 // Under a pre-shared password this is a label, not an identity proof: any
-// password holder can claim any SenderID. Binding it into the AAD only
-// guarantees it cannot be altered independently of the ciphertext.
+// password holder can claim any SenderID. It is bound into the associated data,
+// so it cannot be altered independently of the ciphertext.
 type SenderID [8]byte
-
-// headerLen is version + sender + timestamp (unix ms, big endian).
-const headerLen = 1 + len(SenderID{}) + 8
-
-// aad builds the associated data: version || sender || timestamp || len(format) || format.
-// Everything the receiver trusts outside the ciphertext body is covered, so
-// changing any of it makes the GCM tag check fail.
-func aad(version byte, sender SenderID, tsMillis uint64, format string) []byte {
-	out := make([]byte, 0, headerLen+2+len(format))
-	out = append(out, version)
-	out = append(out, sender[:]...)
-	out = binary.BigEndian.AppendUint64(out, tsMillis)
-	out = binary.BigEndian.AppendUint16(out, uint16(len(format)))
-	return append(out, format...)
-}
-
-// Encrypt returns:
-//
-//	[ version (1) ][ sender (8) ][ unix-ms timestamp (8) ][ nonce (12, random) ][ ciphertext ][ tag (16) ]
-//
-// format (the clipboard MIME type carried in the frame header) and sender
-// are authenticated as associated data.
-func (c *Cipher) Encrypt(plaintext []byte, sender SenderID, format string) ([]byte, error) {
-	if len(format) > math.MaxUint16 {
-		return nil, errors.New("format too long")
-	}
-
-	out := make([]byte, headerLen+nonceLen, headerLen+nonceLen+len(plaintext)+c.aead.Overhead())
-	out[0] = Version
-	copy(out[1:], sender[:])
-	ts := uint64(c.now().UnixMilli())
-	binary.BigEndian.PutUint64(out[1+len(sender):], ts)
-
-	nonce := out[headerLen : headerLen+nonceLen]
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, fmt.Errorf("generate nonce: %w", err)
-	}
-
-	return c.aead.Seal(out, nonce, plaintext, aad(Version, sender, ts, format)), nil
-}
-
-// Decrypt authenticates and decrypts a message produced by Encrypt.
-// format must be the format the frame header claims; if it (or the sender,
-// or the version) was altered in transit, authentication fails.
-func (c *Cipher) Decrypt(msg []byte, format string) ([]byte, SenderID, error) {
-	var sender SenderID
-
-	if len(msg) < headerLen+nonceLen+c.aead.Overhead() {
-		return nil, sender, ErrCiphertextTooShort
-	}
-	if msg[0] != Version {
-		return nil, sender, ErrUnsupportedVersion
-	}
-	copy(sender[:], msg[1:1+len(sender)])
-	tsMillis := binary.BigEndian.Uint64(msg[1+len(sender) : headerLen])
-
-	nonce := msg[headerLen : headerLen+nonceLen]
-	plaintext, err := c.aead.Open(nil, nonce, msg[headerLen+nonceLen:], aad(msg[0], sender, tsMillis, format))
-	if err != nil {
-		return nil, SenderID{}, ErrInvalidPassword
-	}
-
-	// Replay checks run only AFTER authentication: the timestamp and nonce
-	// are now known to come from a password holder, and unauthenticated
-	// traffic cannot populate the cache.
-	var key replayKey
-	copy(key[:nonceLen], nonce)
-	copy(key[nonceLen:], sender[:])
-	if err := c.replay.accept(key, time.UnixMilli(int64(tsMillis)), c.now()); err != nil {
-		return nil, SenderID{}, err
-	}
-
-	return plaintext, sender, nil
-}

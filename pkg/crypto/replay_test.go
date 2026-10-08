@@ -143,7 +143,7 @@ func TestTamperedTimestampFailsAuthentication(t *testing.T) {
 
 	msg, _ := sender.Encrypt([]byte("x"), testSender, testFormat)
 	// An attacker "refreshes" an old capture by rewriting its timestamp.
-	msg[headerLen-1] ^= 0x01
+	msg[offNonce-1] ^= 0x01 // last byte of the timestamp
 
 	if _, _, err := receiver.Decrypt(msg, testFormat); !errors.Is(err, ErrInvalidPassword) {
 		t.Fatalf("timestamp tampering: got %v, want authentication failure", err)

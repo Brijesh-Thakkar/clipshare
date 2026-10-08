@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -31,10 +32,6 @@ func (f *fakeClipboard) Read(
 		return clipboard.Item{}, err
 	}
 
-	if format != clipboard.FormatText {
-		return clipboard.Item{}, clipboard.ErrUnsupported
-	}
-
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -42,10 +39,23 @@ func (f *fakeClipboard) Read(
 		return clipboard.Item{}, clipboard.ErrEmpty
 	}
 
+	if format != f.item.Format {
+		return clipboard.Item{}, clipboard.ErrUnsupported
+	}
+
 	return clipboard.Item{
 		Data:   append([]byte(nil), f.item.Data...),
 		Format: f.item.Format,
 	}, nil
+}
+
+func (f *fakeClipboard) Formats(context.Context) ([]clipboard.Format, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.item.Data) == 0 {
+		return nil, clipboard.ErrEmpty
+	}
+	return []clipboard.Format{f.item.Format}, nil
 }
 
 func (f *fakeClipboard) Write(
@@ -56,7 +66,7 @@ func (f *fakeClipboard) Write(
 		return err
 	}
 
-	if item.Format != clipboard.FormatText {
+	if !item.Format.Supported() {
 		return clipboard.ErrUnsupported
 	}
 
@@ -116,7 +126,7 @@ func startWatcher(t *testing.T, engine *Engine, ctx context.Context) (tk *manual
 	d := make(chan error, 1)
 
 	go func() {
-		d <- engine.StartWatcher(ctx, func(item clipboard.Item) { rec <- item })
+		d <- engine.StartWatcher(ctx, func(item clipboard.Item, _ Meta) { rec <- item })
 	}()
 
 	return tk, rec, d
@@ -159,6 +169,10 @@ func (b *blockingClipboard) Read(ctx context.Context, _ clipboard.Format) (clipb
 	return clipboard.Item{}, ctx.Err()
 }
 
+func (b *blockingClipboard) Formats(context.Context) ([]clipboard.Format, error) {
+	return []clipboard.Format{clipboard.FormatText}, nil
+}
+
 func (b *blockingClipboard) Write(context.Context, clipboard.Item) error { return nil }
 
 // flakyClipboard fails the first n reads with a transient error, then behaves
@@ -177,6 +191,10 @@ func (f *flakyClipboard) Read(context.Context, clipboard.Format) (clipboard.Item
 		return clipboard.Item{}, errors.New("transient clipboard error")
 	}
 	return f.item, nil
+}
+
+func (f *flakyClipboard) Formats(context.Context) ([]clipboard.Format, error) {
+	return []clipboard.Format{clipboard.FormatText}, nil
 }
 
 func (f *flakyClipboard) Write(context.Context, clipboard.Item) error { return nil }
@@ -430,6 +448,10 @@ func (f *failingClipboard) Read(
 	return clipboard.Item{}, f.err
 }
 
+func (f *failingClipboard) Formats(context.Context) ([]clipboard.Format, error) {
+	return []clipboard.Format{clipboard.FormatText}, nil
+}
+
 func (f *failingClipboard) Write(
 	ctx context.Context,
 	item clipboard.Item,
@@ -487,7 +509,7 @@ func TestStartWatcherSurvivesTransientReadErrors(t *testing.T) {
 
 func TestStartWatcherRejectsBadConfiguration(t *testing.T) {
 	ctx := context.Background()
-	cb := func(clipboard.Item) {}
+	cb := func(clipboard.Item, Meta) {}
 
 	if err := NewEngine(nil, time.Second).StartWatcher(ctx, cb); err == nil {
 		t.Error("nil clipboard accepted")
@@ -497,5 +519,72 @@ func TestStartWatcherRejectsBadConfiguration(t *testing.T) {
 	}
 	if err := NewEngine(&fakeClipboard{}, time.Second).StartWatcher(ctx, nil); err == nil {
 		t.Error("nil callback accepted")
+	}
+}
+
+// The engine moves bytes labelled with a format; it does not care which. An image is delivered
+// as an image, and identical bytes under a different format are a different item.
+func TestEngineIsFormatAgnostic(t *testing.T) {
+	board := &fakeClipboard{}
+	engine := NewEngine(board, time.Hour)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tk, received, done := startWatcher(t, engine, ctx)
+
+	png := clipboard.Item{Data: []byte("\x89PNG-bytes"), Format: clipboard.FormatPNG}
+	if err := board.Write(ctx, png); err != nil {
+		t.Fatal(err)
+	}
+	tk.tick(t)
+	if got := mustReceive(t, received, "png item"); got.Format != clipboard.FormatPNG || !bytes.Equal(got.Data, png.Data) {
+		t.Fatalf("got %+v", got)
+	}
+
+	// Same bytes, different format: a NEW item, not a duplicate.
+	if err := board.Write(ctx, clipboard.Item{Data: png.Data, Format: clipboard.FormatText}); err != nil {
+		t.Fatal(err)
+	}
+	tk.tick(t)
+	if got := mustReceive(t, received, "same bytes as text"); got.Format != clipboard.FormatText {
+		t.Fatalf("got %+v", got)
+	}
+
+	stopWatcher(t, cancel, done)
+}
+
+// Identity of an item is its format and its exact bytes, binary or not, and computing it must not
+// copy the payload (large images are hashed on every poll tick in the fallback mode).
+func TestItemIdentityIsExactBinaryContentAndDoesNotCopyThePayload(t *testing.T) {
+	a := clipboard.Item{Data: []byte{0x00, 0xff, 0x00, 0x89, 'P', 'N', 'G'}, Format: clipboard.FormatPNG}
+	same := clipboard.Item{Data: append([]byte(nil), a.Data...), Format: clipboard.FormatPNG}
+
+	if hashItem(a) != hashItem(same) {
+		t.Fatal("identical bytes and format hashed differently")
+	}
+
+	flipped := clipboard.Item{Data: append([]byte(nil), a.Data...), Format: clipboard.FormatPNG}
+	flipped.Data[3] ^= 1
+	if hashItem(a) == hashItem(flipped) {
+		t.Fatal("a single flipped bit was not noticed")
+	}
+
+	// NUL bytes must not truncate or confuse the hash input (format || 0x00 || data).
+	withNul := clipboard.Item{Data: []byte("x\x00y"), Format: clipboard.FormatText}
+	without := clipboard.Item{Data: []byte("xy"), Format: clipboard.FormatText}
+	if hashItem(withNul) == hashItem(without) {
+		t.Fatal("NUL byte ignored")
+	}
+
+	big := clipboard.Item{Data: make([]byte, 8<<20), Format: clipboard.FormatPNG}
+
+	// Bytes allocated, not allocation COUNT: copying the payload is one huge allocation.
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_ = hashItem(big)
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 64<<10 {
+		t.Fatalf("hashing an 8 MiB item allocated %d bytes; it must not copy the payload", got)
 	}
 }

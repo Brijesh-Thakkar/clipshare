@@ -3,7 +3,7 @@ package e2e
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +20,9 @@ import (
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/transport"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/wire"
 )
 
 const (
@@ -96,7 +98,7 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	if err := os.Mkdir(binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fake := "#!/bin/sh\ncase \"$*\" in\n *\" -o\"*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; cat \"$FAKE_CLIP_FILE\" ;;\n *\" -i\"*) cat > \"$FAKE_CLIP_FILE\" ;;\nesac\n"
+	fake := "#!/bin/sh\ncase \"$*\" in\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *\" -o\"*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; cat \"$FAKE_CLIP_FILE\" ;;\n *\" -i\"*) cat > \"$FAKE_CLIP_FILE\" ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(binDir, "xclip"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -146,10 +148,10 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 		}
 	}
 
-	send := func(item clipboard.Item) error {
+	send := func(msg protocol.Message) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		return transport.Send(ctx, tcpAddr, item)
+		return transport.Send(ctx, tcpAddr, msg)
 	}
 
 	clip := func() string {
@@ -166,7 +168,6 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	format := string(clipboard.FormatText)
 	sender := clipcrypto.SenderID{9, 9, 9}
 
 	// Everything below waits for OBSERVED EVENTS in the daemon's log, never for a
@@ -176,13 +177,14 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	// been logged.
 	count := func(sub string) int { return strings.Count(logs.String(), sub) }
 	const (
-		logDropped = "dropped invalid frame"                 // transport: malformed/oversized/short frame
-		logRejects = "rejected incoming clipboard message"   // crypto: bad password/version/replay/stale
-		logApplyEr = "failed to apply remote clipboard item" // authentic, but the clipboard refused it
-		logReplay  = "replayed message rejected"             // crypto: ErrReplay
-		logSending = "sending encrypted clipboard item"      // dispatcher reached a peer
+		logDropped  = "dropped invalid frame"                       // transport: malformed/oversized/short frame
+		logIncompat = "dropped a message from an incompatible peer" // transport: pre-v3 / other-version peer (WARN)
+		logRejects  = "rejected incoming clipboard message"         // crypto: bad password/version/replay/stale
+		logApplyEr  = "failed to apply remote clipboard item"       // authentic, but the clipboard refused it
+		logReplay   = "replayed message rejected"                   // crypto: ErrReplay
+		logSending  = "sending encrypted clipboard item"            // dispatcher reached a peer
 	)
-	outcomes := func() int { return count(logDropped) + count(logRejects) + count(logApplyEr) }
+	outcomes := func() int { return count(logDropped) + count(logIncompat) + count(logRejects) + count(logApplyEr) }
 	processed := 0
 	barrier := func(what string) {
 		t.Helper()
@@ -193,17 +195,24 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	}
 
 	// --- hostile TCP input -------------------------------------------------
-	var huge [5]byte
-	binary.BigEndian.PutUint32(huge[:4], 0xFFFFFFFF)
-	huge[4] = 1
+	hdr := func(h protocol.Header) []byte {
+		h.Version = protocol.Version
+		return h.Bytes()
+	}
+	clipHdr := func(length uint32) protocol.Header {
+		return protocol.Header{Type: protocol.TypeClip, Format: protocol.FormatText, Length: length}
+	}
+	legacy := append([]byte{0, 0, 0, 40, 1}, bytes.Repeat([]byte{0x01}, 40)...) // an old (pre-v3) peer's frame
+
 	for i, b := range [][]byte{
-		{},                               // connect + disconnect            -> dropped frame
-		{0x00, 0x00},                     // truncated length                -> dropped frame
-		{0, 0, 0, 0},                     // zero length                     -> dropped frame
-		{0, 0, 0, 1, 1},                  // frame with no data              -> reaches crypto, rejected
-		{0, 0, 0, 9, 1, 'a', 'b'},        // disconnect mid-message          -> dropped frame
-		huge[:],                          // 4 GiB claim                     -> dropped frame
-		[]byte("GET / HTTP/1.1\r\n\r\n"), // wrong protocol                  -> dropped frame
+		{},                                // connect + disconnect            -> dropped frame
+		{0x00, 0x00},                      // truncated header                -> dropped frame
+		{0, 0, 0, 0},                      // truncated header                -> dropped frame
+		hdr(clipHdr(0)),                   // valid message, empty body       -> reaches crypto, rejected
+		append(hdr(clipHdr(9)), 'a', 'b'), // disconnect mid-message          -> dropped frame
+		hdr(clipHdr(0xFFFFFFFF)),          // 4 GiB claim                     -> dropped frame
+		[]byte("GET / HTTP/1.1\r\n\r\n"),  // wrong protocol                  -> dropped frame
+		legacy,                            // pre-v3 peer                     -> dropped frame (told to upgrade)
 	} {
 		c, err := net.Dial("tcp", tcpAddr)
 		if err != nil {
@@ -214,37 +223,57 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 		barrier(fmt.Sprintf("malformed TCP input #%d", i))
 	}
 
-	// Well-formed frames that must fail in the crypto layer.
-	wrong, _ := bad.Encrypt([]byte(secretPayload+"-wrong"), sender, format) // WRONG password
-	for name, data := range map[string][]byte{
+	// Well-formed messages that must fail in the crypto layer.
+	wrong, err := wire.SealItem(bad, sender, clipboard.Item{Data: []byte(secretPayload + "-wrong"), Format: clipboard.FormatText}, wire.CopyNow()) // WRONG password
+	if err != nil {
+		t.Fatal(err)
+	}
+	genuine, err := wire.SealItem(good, sender, clipboard.Item{Data: []byte(secretPayload + "-relabel"), Format: clipboard.FormatText}, wire.CopyNow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	relabelled := genuine
+	relabelled.Header.Format = protocol.FormatPNG // an attacker relabels a text clip as an image
+	for name, msg := range map[string]protocol.Message{
 		"wrong-password message": wrong,
-		"garbage ciphertext":     bytes.Repeat([]byte{0xAB}, 64),
-		"v1-style message":       bytes.Repeat([]byte{0x01}, 40),
+		"garbage ciphertext":     {Header: clipHdr(64), Body: bytes.Repeat([]byte{0xAB}, 64)},
+		"relabelled header":      relabelled,
 	} {
-		if err := send(clipboard.Item{Data: data, Format: clipboard.FormatText}); err != nil {
+		if err := send(msg); err != nil {
 			t.Fatalf("send %s: %v", name, err)
 		}
 		barrier(name)
 	}
 
 	// Authentic message with an empty plaintext: authenticates, then the clipboard refuses it.
-	empty, _ := good.Encrypt(nil, sender, format)
-	if err := send(clipboard.Item{Data: empty, Format: clipboard.FormatText}); err != nil {
+	empty, err := wire.SealItem(good, sender, clipboard.Item{Data: nil, Format: clipboard.FormatText}, wire.CopyNow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := send(empty); err != nil {
 		t.Fatalf("send: %v", err)
 	}
 	barrier("authentic empty message")
 
-	// Every input was processed; now the absences mean something. Exactly 6 frames were
-	// malformed, 4 messages were rejected by crypto (the 1-byte frame + 3 bad ones), and
-	// the empty one failed to apply.
+	// Every input was processed; now the absences mean something. Exactly 7 inputs were
+	// malformed at the framing level, 4 messages were rejected by crypto (the empty-body
+	// one, the wrong password, the garbage and the relabelled header), and the empty
+	// authentic one failed to apply.
 	if got := count(logDropped); got != 6 {
 		t.Fatalf("dropped-frame events = %d, want 6", got)
+	}
+	if got := count(logIncompat); got != 1 {
+		t.Fatalf("incompatible-peer warnings = %d, want 1 (the pre-v3 frame)", got)
 	}
 	if got := count(logRejects); got != 4 {
 		t.Fatalf("crypto rejections = %d, want 4", got)
 	}
 	if got := count(logApplyEr); got != 1 {
 		t.Fatalf("apply failures = %d, want 1", got)
+	}
+	// The pre-v3 peer was told what to do about it, not just dropped.
+	if !strings.Contains(logs.String(), "upgrade") {
+		t.Fatalf("a pre-v3 peer's frame was dropped without telling the operator to upgrade:\n%s", logs.String())
 	}
 	if got := clip(); got != "" {
 		t.Fatalf("hostile input changed the clipboard: %q", got)
@@ -326,8 +355,11 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	assertAlive("hostile UDP input")
 
 	// --- the daemon still serves a legitimate peer ---------------------------
-	legit, _ := good.Encrypt([]byte(secretPayload), sender, format)
-	if err := send(clipboard.Item{Data: legit, Format: clipboard.FormatText}); err != nil {
+	legit, err := wire.SealItem(good, sender, clipboard.Item{Data: []byte(secretPayload), Format: clipboard.FormatText}, wire.CopyNow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := send(legit); err != nil {
 		t.Fatalf("send legit: %v", err)
 	}
 	eventually(t, "legit message applied", 3*time.Second, func() bool { return clip() == secretPayload })
@@ -349,7 +381,7 @@ func TestDaemonSurvivesHostileInput(t *testing.T) {
 	//    a fixed sleep followed by "the clipboard is unchanged" would also pass if the
 	//    frame had not been looked at yet.
 	replaysBefore := count(logReplay)
-	if err := send(clipboard.Item{Data: legit, Format: clipboard.FormatText}); err != nil {
+	if err := send(legit); err != nil {
 		t.Fatalf("send replay: %v", err)
 	}
 	eventually(t, "the replayed frame to be rejected", 10*time.Second, func() bool {
@@ -545,12 +577,18 @@ func startLoopbackNode(t *testing.T, bin, dir, name string, tcp, udp, peerUDP in
 
 func startLoopbackNodeEnv(t *testing.T, bin, dir, name string, tcp, udp, peerUDP int, extraEnv ...string) *loopbackNode {
 	t.Helper()
+	return startLoopbackNodeLevel(t, bin, dir, name, "debug", tcp, udp, peerUDP, extraEnv...)
+}
+
+// startLoopbackNodeLevel is startLoopbackNode with an explicit -log-level.
+func startLoopbackNodeLevel(t *testing.T, bin, dir, name, level string, tcp, udp, peerUDP int, extraEnv ...string) *loopbackNode {
+	t.Helper()
 
 	binDir := filepath.Join(dir, name+"-bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fake := "#!/bin/sh\ncase \"$*\" in\n *\" -o\"*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; cat \"$FAKE_CLIP_FILE\" ;;\n *\" -i\"*) cat > \"$FAKE_CLIP_FILE.tmp\" && mv \"$FAKE_CLIP_FILE.tmp\" \"$FAKE_CLIP_FILE\" ;;\nesac\n"
+	fake := "#!/bin/sh\ncase \"$*\" in\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *TARGETS*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; echo UTF8_STRING ;;\n *\" -o\"*) [ -s \"$FAKE_CLIP_FILE\" ] || exit 1; cat \"$FAKE_CLIP_FILE\" ;;\n *\" -i\"*) cat > \"$FAKE_CLIP_FILE.tmp\" && mv \"$FAKE_CLIP_FILE.tmp\" \"$FAKE_CLIP_FILE\" ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(binDir, "xclip"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +602,7 @@ func startLoopbackNodeEnv(t *testing.T, bin, dir, name string, tcp, udp, peerUDP
 		"-listen", fmt.Sprintf("127.0.0.1:%d", tcp),
 		"-bcast-listen", fmt.Sprintf("127.0.0.1:%d", udp),
 		"-bcast", fmt.Sprintf("127.0.0.1:%d", peerUDP),
-		"-password-file", pw, "-interval", "50ms", "-log-level", "debug",
+		"-password-file", pw, "-interval", "50ms", "-log-level", level,
 	)
 	n.cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "DISPLAY=:fake", "FAKE_CLIP_FILE="+n.clipFile)
 	n.cmd.Env = append(n.cmd.Env, extraEnv...)
@@ -747,4 +785,164 @@ func TestFailedStartupNeverSendsReady(t *testing.T) {
 	if sd.has("READY=1") {
 		t.Fatalf("a daemon that failed to start sent READY=1: %q", sd.all())
 	}
+}
+
+// A peer that predates protocol v3 can never sync with this build. The operator must be
+// told, with an actionable message, at the default (info) log level, not only at debug.
+// The beacon is authentic (it needs the password to produce), so the message is trustworthy.
+func TestPreV3PeerAnnouncementIsReportedAtInfoLevel(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+
+	tcp, udp := freeTCPPort(t), freeUDPPort(t)
+	// Run at the DEFAULT level: the report must reach an operator who never turned debug on.
+	n := startLoopbackNodeLevel(t, bin, dir, "a", "info", tcp, udp, freeUDPPort(t))
+
+	good, err := clipcrypto.NewCipher(daemonPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := good.LegacyBeaconAuth() // a v2 peer signed with the v2-labelled beacon key
+
+	// Exactly what a v2 daemon broadcast: no "proto" field, signed over the v2 input.
+	ts := time.Now().Unix()
+	input := fmt.Sprintf("clipshare-beacon-v2|%d:%s|%d:%s|%d", len("old-peer"), "old-peer", len("127.0.0.1:7000"), "127.0.0.1:7000", ts)
+	mac := hex.EncodeToString(auth.Sign([]byte(input)))
+	beacon := fmt.Sprintf(`{"id":"old-peer","addr":"127.0.0.1:7000","ts":%d,"mac":"%s"}`, ts, mac)
+
+	u, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", udp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	_, _ = u.Write([]byte(beacon))
+
+	eventually(t, "the daemon to report the old peer", 10*time.Second, func() bool {
+		return strings.Contains(n.logs.String(), "cannot sync with this node")
+	})
+	out := n.logs.String()
+	for _, want := range []string{"OLDER", "upgrade", "127.0.0.1"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("report lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// Two machines whose users copy at the same moment must END UP WITH THE SAME CLIPBOARD, whichever
+// copy each daemon happens to see first. (Two real daemons, loopback, stub xclip; the engine's unit
+// tests prove WHICH copy wins; this proves the assembled system converges.)
+func TestSimultaneousCopiesConvergeAcrossTwoDaemons(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+
+	ta, ua := freeTCPPort(t), freeUDPPort(t)
+	tb, ub := freeTCPPort(t), freeUDPPort(t)
+	a := startLoopbackNode(t, bin, dir, "a", ta, ua, ub)
+	b := startLoopbackNode(t, bin, dir, "b", tb, ub, ua)
+
+	// Wait until the two have found each other, observed by a copy actually crossing.
+	a.setClip(t, "warm-up")
+	eventually(t, "discovery (the warm-up copy to reach B)", 20*time.Second, func() bool { return b.clip() == "warm-up" })
+
+	for round := 0; round < 5; round++ {
+		a.setClip(t, fmt.Sprintf("round %d from A", round))
+		b.setClip(t, fmt.Sprintf("round %d from B", round))
+
+		eventually(t, fmt.Sprintf("round %d: both clipboards to agree", round), 15*time.Second, func() bool {
+			ca, cb := a.clip(), b.clip()
+			return ca == cb && strings.HasPrefix(ca, fmt.Sprintf("round %d from", round))
+		})
+
+		// And it stays that way: a later copy still propagates normally (no stuck state).
+		a.setClip(t, fmt.Sprintf("round %d follow-up", round))
+		eventually(t, fmt.Sprintf("round %d: a later copy to propagate", round), 15*time.Second, func() bool {
+			return b.clip() == fmt.Sprintf("round %d follow-up", round) && a.clip() == b.clip()
+		})
+	}
+
+	for _, n := range []*loopbackNode{a, b} {
+		if strings.Contains(n.logs.String(), "round ") {
+			t.Fatal("clipboard content appeared in a log")
+		}
+	}
+}
+
+// A DETERMINISTIC crossing of two conflicting copies. The daemons start unaware of each other (their
+// beacons go nowhere). B's user copies first, A's user copies later; each daemon holds its item because
+// it has no peer. Then the test introduces them with genuine signed beacons, so the two held items cross
+// on the wire at the same moment: B sends its OLDER copy to A while A sends its NEWER copy to B.
+//
+// With conflict resolution both machines end with the newer copy. Without it they would simply swap
+// (A gets B's old item, B gets A's new one) and never agree. This is the case the random test above hits
+// only about 1% of the time, because independent polling phases usually let one copy win outright.
+func TestOlderAndNewerCopiesCrossingOnTheWireResolveToTheNewer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping daemon process test in short mode")
+	}
+	dir := t.TempDir()
+	bin := buildDaemon(t, dir)
+
+	ta, ua := freeTCPPort(t), freeUDPPort(t)
+	tb, ub := freeTCPPort(t), freeUDPPort(t)
+	nowhere := freeUDPPort(t) // nobody listens: neither daemon can find the other yet
+
+	a := startLoopbackNode(t, bin, dir, "a", ta, ua, nowhere)
+	b := startLoopbackNode(t, bin, dir, "b", tb, ub, nowhere)
+
+	b.setClip(t, "the OLDER copy, made on B")
+	eventually(t, "B to hold its copy (no peer yet)", 10*time.Second, func() bool {
+		return strings.Contains(b.logs.String(), "holding clipboard item")
+	})
+
+	time.Sleep(400 * time.Millisecond) // real elapsed time between the two copies, far above the clock resolution
+
+	a.setClip(t, "the NEWER copy, made on A")
+	eventually(t, "A to hold its copy (no peer yet)", 10*time.Second, func() bool {
+		return strings.Contains(a.logs.String(), "holding clipboard item")
+	})
+
+	// Introduce them: genuine signed beacons, each daemon told about the other's TCP address.
+	cipher, err := clipcrypto.NewCipher(daemonPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, intro := range []struct {
+		id      string
+		tcp     int // the address being announced
+		toUDP   int // the daemon being told
+		display string
+	}{
+		{"fake-b", tb, ua, "to A about B"},
+		{"fake-a", ta, ub, "to B about A"},
+	} {
+		reg := discovery.NewRegistry(intro.id, fmt.Sprintf("127.0.0.1:%d", intro.tcp),
+			fmt.Sprintf("127.0.0.1:%d", freeUDPPort(t)), fmt.Sprintf("127.0.0.1:%d", intro.toUDP))
+		reg.SetAuthenticator(cipher.BeaconAuth())
+		if err := reg.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer reg.Close()
+	}
+
+	eventually(t, "both machines to agree", 20*time.Second, func() bool {
+		return a.clip() == b.clip() && a.clip() != ""
+	})
+
+	const want = "the NEWER copy, made on A"
+	if a.clip() != want || b.clip() != want {
+		t.Fatalf("A has %q, B has %q; both should have the newer copy", a.clip(), b.clip())
+	}
+
+	// B said so: it received A's newer item and applied it; A received B's older item and kept its own.
+	eventually(t, "A to report keeping its newer copy", 10*time.Second, func() bool {
+		return strings.Contains(a.logs.String(), "kept a newer copy")
+	})
 }

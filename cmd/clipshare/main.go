@@ -15,13 +15,16 @@ import (
 	"time"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard/x11"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/config"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/sdnotify"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/secret"
 	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/transport"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/wire"
 )
 
 func main() {
@@ -90,13 +93,24 @@ func main() {
 	log.Printf("clipshare node ID: %s", nodeID)
 
 	// Initialize the native OS clipboard implementation.
-	board := &clipboard.X11Clipboard{}
+	// MaxBytes bounds what one clipboard read will accept, so an enormous selection is refused
+	// rather than buffered.
+	board := &x11.Clipboard{MaxBytes: cfg.MaxPayloadSize}
 
 	// Initialize the synchronization engine.
 	engine := syncengine.NewEngine(
 		board,
 		cfg.PollInterval,
 	)
+
+	// "auto": use the windowing system's change events when the backend offers them (idle cost
+	// ~0, and re-copying identical content is seen); the engine falls back to polling by itself if
+	// they are unavailable. "xclip": always poll.
+	engine.SetEvents(cfg.ClipboardBackend == config.BackendAuto)
+
+	// Local copies are stamped with this node's label, so a tie in copy time is broken the same way
+	// on every machine.
+	engine.SetIdentity(senderID)
 
 	// Initialize and bind the TCP server FIRST.
 	//
@@ -106,14 +120,13 @@ func main() {
 
 	limits := transport.DefaultLimits()
 	limits.OnReject = newRejectLogger(5 * time.Second)
-	// Debug only: lets an operator (and the process tests) see that a malformed
-	// frame was received and dropped. The error describes the framing problem,
+	// Every invalid frame is reported (debug), and an incompatible-version peer is
+	// reported at WARN with what to do. The error describes the framing problem,
 	// never the content.
-	limits.OnFrameError = func(remote net.Addr, err error) {
-		slog.Debug("dropped invalid frame", "remote", remote.String(), "reason", err)
-	}
-	// The receiver accepts frames up to the configured content size plus
-	// room for the frame header and encryption envelope.
+	limits.OnFrameError = newFrameErrorLogger(30 * time.Second)
+
+	// The receiver accepts message bodies up to the configured content size plus room
+	// for the sealed-body overhead (sender, timestamp, nonce, tag).
 	limits.MaxPayload = uint32(cfg.MaxPayloadSize + config.WireHeadroom)
 	server.SetLimits(limits)
 
@@ -136,6 +149,32 @@ func main() {
 
 	// Only holders of the password can announce themselves as peers.
 	registry.SetAuthenticator(cph.BeaconAuth())
+	registry.SetLegacyAuthenticator(cph.LegacyBeaconAuth()) // recognise (never accept) pre-v3 peers
+
+	// Debounced pull: large items are announced and fetched on request (see pull.go). The sealed copy
+	// of an announced item is kept for two minutes at most, one item at a time.
+	pulls := &pullService{
+		cph:        cph,
+		self:       senderID,
+		threshold:  cfg.PullThreshold,
+		maxContent: cfg.MaxPayloadSize,
+		port:       uint16(server.Addr().(*net.TCPAddr).Port),
+		snaps:      syncengine.NewSnapshots(2 * time.Minute),
+		serving:    make(chan struct{}, maxConcurrentFetchServes),
+		request:    transport.Request,
+	}
+	pulls.puller = syncengine.NewPuller(syncengine.PullConfig{
+		Settle: cfg.PullSettle,
+		Fetch:  pulls.fetch,
+		Newer: func(from [8]byte, m syncengine.Meta) bool {
+			return engine.Newer(from, m)
+		},
+		Apply: func(ctx context.Context, item clipboard.Item, from [8]byte, m syncengine.Meta) (syncengine.Result, error) {
+			return engine.ApplyRemote(ctx, item, from, m)
+		},
+		OnEvent: logPullEvent,
+	})
+	defer pulls.puller.Stop()
 
 	// A copy made before any peer is known is held and delivered when one
 	// appears, instead of being silently dropped.
@@ -148,10 +187,13 @@ func main() {
 			}
 			return addrs
 		},
-		newSender(cph, senderID, transport.Send),
+		// Inline for small items, a ref for large ones; the copy time is when the user copied, even if the
+		// item was held before sending.
+		newSender(pulls.seal, transport.Send),
 		syncengine.DefaultHoldTTL,
 	)
 	registry.SetOnNewPeer(func(discovery.Peer) { dispatcher.PeerAppeared() })
+	registry.SetOnIncompatible(newIncompatibleBeaconLogger(time.Minute))
 	go dispatcher.Run(ctx)
 
 	if err := registry.Start(ctx); err != nil {
@@ -173,26 +215,45 @@ func main() {
 
 	// Start the TCP server.
 	go func() {
-		err := server.Serve(ctx, func(item clipboard.Item) {
-			slog.Debug("received encrypted clipboard item", "bytes", len(item.Data))
+		err := server.ServeReply(ctx, func(remote net.Addr, msg protocol.Message, reply transport.Replier) {
+			slog.Debug("received message",
+				"remote", remote.String(), "type", msg.Header.Type.String(),
+				"format", uint16(msg.Header.Format), "bytes", len(msg.Body))
 
-			// Decrypt and authenticate the received payload before
-			// passing it to the clipboard synchronization engine.
-			decryptedData, _, err := cph.Decrypt(item.Data, string(item.Format))
-			if err != nil {
-				// The error is one of the crypto package's sentinel
-				// errors (bad password/corrupt, unsupported version,
-				// replay, stale timestamp); none contains payload bytes.
-				slog.Warn("rejected incoming clipboard message", "reason", err)
+			// ref, fetch and data belong to debounced pull.
+			if pulls.handle(ctx, remote, msg, reply) {
 				return
 			}
 
-			item.Data = decryptedData
+			if msg.Header.Type != protocol.TypeClip {
+				slog.Warn("rejected incoming clipboard message",
+					"remote", remote.String(), "reason", "message type not supported by this build: "+msg.Header.Type.String())
+				return
+			}
+
+			// Authenticate header and body together before anything is applied.
+			item, from, copied, err := wire.OpenItem(cph, msg)
+			if err != nil {
+				// The error is one of the crypto/wire sentinel errors (bad
+				// password/corrupt, replay, stale timestamp, unsupported format);
+				// none contains payload bytes.
+				slog.Warn("rejected incoming clipboard message", "remote", remote.String(), "reason", err)
+				return
+			}
 
 			slog.Debug("decrypted clipboard item", "bytes", len(item.Data))
 
-			if err := engine.OnRemoteItem(ctx, item); err != nil {
+			result, err := engine.ApplyRemote(ctx, item, from, syncengine.Meta{CopiedAt: copied.CopiedAt, Seq: copied.Seq})
+			if err != nil {
 				slog.Warn("failed to apply remote clipboard item", "err", err)
+				return
+			}
+
+			if result == syncengine.Superseded {
+				// Two machines copied at about the same time (or an old item arrived late): the newest
+				// copy won, deterministically, on every machine. Metadata only.
+				slog.Info("kept a newer copy; ignored an older remote item",
+					"remote", remote.String(), "remote_copied_at", copied.CopiedAt.Format(time.RFC3339Nano), "bytes", len(item.Data))
 			}
 		})
 
@@ -201,7 +262,7 @@ func main() {
 
 	// Start the local clipboard watcher.
 	go func() {
-		err := engine.StartWatcher(ctx, func(item clipboard.Item) {
+		err := engine.StartWatcher(ctx, func(item clipboard.Item, meta syncengine.Meta) {
 			if int64(len(item.Data)) > cfg.MaxPayloadSize {
 				slog.Warn(
 					"clipboard item exceeds max-payload-size; not sending",
@@ -213,7 +274,7 @@ func main() {
 
 			// Sends now if any peer is reachable; otherwise holds the item
 			// (bounded, latest only) and sends it when a peer appears.
-			dispatcher.OnLocalChange(ctx, item)
+			dispatcher.OnLocalChange(ctx, item, meta)
 		})
 
 		errCh <- err

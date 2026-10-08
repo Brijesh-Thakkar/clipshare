@@ -11,6 +11,8 @@
 
 - **Shared-password encryption**: clipboard payloads are encrypted with **AES-256-GCM** using a key derived from a pre-shared password, so plaintext does not cross the network. See the security notice below for what this does and does not protect.
 - **Zero-Configuration Discovery**: Automatic peer discovery using local UDP broadcasting. Nodes dynamically enter and exit the peer registry without a centralized server.
+- **Text and PNG images**: both sync, validated on send and on receipt. Large items can be announced and fetched on request (**debounced pull**, `-pull-threshold`): copying several large items in a row transfers only the last. It is not lazy transfer; nothing waits for you to paste.
+- **Change events**: on X11 the daemon subscribes to clipboard change events (no polling, and re-copying identical content is noticed), falling back to polling by itself.
 - **Deduplication Engine**: Built-in state engine to eliminate sync loops and redundant network writes.
 - **Flexible Configuration**: Defaults, an optional YAML file, and CLI flags, in that order of precedence. The password is never read from the YAML file.
 - **Boundary Protections**: Bounded frame size, connection counts and peer table to limit what a hostile LAN host can consume.
@@ -69,7 +71,7 @@ ClipShare refuses to start if the file is readable by group/others or not owned 
 |                                                                                   |
 |  +------------------+         +------------------+         +-------------------+  |
 |  |  OS Clipboard    | <-----> |   Sync Engine    | <-----> | Crypto Subsystem  |  |
-|  | (X11/Wayland/etc)|         |  (Deduplication) |         | (AES-256-GCM)|  |
+|  | (X11 today)     |         |  (Deduplication) |         | (AES-256-GCM)|  |
 |  +------------------+         +------------------+         +-------------------+  |
 |                                                                      |            |
 |                                                                      v            |
@@ -261,6 +263,14 @@ The parts that need a real login session cannot be automated safely. After insta
 
 ---
 
+## Compatibility
+
+ClipShare speaks wire protocol **version 3**, a breaking change from earlier builds. All peers on a network must run the same
+version: there is no negotiation. A peer on another version is reported in the log ("peer speaks an OLDER protocol ...
+upgrade all ClipShare peers") instead of failing silently. The format is specified in [`docs/WIRE.md`](docs/WIRE.md).
+
+---
+
 ## Configuration
 
 Settings are resolved in this order, later layers overriding earlier ones:
@@ -283,6 +293,9 @@ authoritative flag list.
 | `-interval` | `poll_interval` | `500ms` | How often the local clipboard is checked (50ms to 1h) |
 | `-max-payload-size` | `max_payload_size` | `10481664` | Largest clipboard item, in bytes, that is sent or accepted (1 to 10481664: the wire format's 10 MiB frame limit less headroom) |
 | `-log-level` | `log_level` | `info` | `debug`, `info`, `warn` or `error` |
+| `-clipboard-backend` | `clipboard_backend` | `auto` | How clipboard changes are detected: `auto` uses X11 change events when available (no polling, and copying identical content again is noticed) and falls back to polling; `xclip` always polls every `-interval` |
+| `-pull-threshold` | `pull_threshold` | `262144` | Items of at least this many bytes are announced with a small message and sent only when a receiver asks for them (**debounced pull**: copying several large items in a row transfers only the last). `0` sends everything inline. This is not lazy transfer: receivers ask after a short delay, not when you paste |
+| `-pull-settle` | `pull_settle` | `2s` | How long a receiver waits for a newer announcement before fetching the latest (100ms to 1m) |
 | `-config` | n/a | see below | Path to a YAML config file |
 | `-password-file` | **not allowed in YAML** | none | **A password source is required.** File holding the shared password (mode 0600, owned by you); `-` reads stdin |
 | `-password` | **not allowed in YAML** | none | **Deprecated and insecure** (visible in `ps` and shell history). Use `-password-file` |
@@ -302,6 +315,7 @@ bcast_listen: ":9999"
 poll_interval: 250ms
 max_payload_size: 1048576
 log_level: debug
+clipboard_backend: auto
 ```
 
 Rules worth knowing:
@@ -357,9 +371,9 @@ cleanup. It needs `Xvfb`, `xclip` and `bubblewrap` (optional), and uses loopback
 ### Fuzzing
 
 ```bash
-go test ./pkg/protocol -run '^$' -fuzz FuzzReadFrame -fuzztime 60s
+go test ./pkg/protocol -run '^$' -fuzz FuzzReadMessage -fuzztime 60s
 ```
-(also `FuzzParseBeacon` in `pkg/discovery`, and `FuzzDecrypt` / `FuzzRoundTrip` in `pkg/crypto`.)
+(also `FuzzParseBeacon` in `pkg/discovery`, `FuzzDecrypt` / `FuzzRoundTrip` in `pkg/crypto`, and `FuzzOpenPullMessages` in `pkg/wire`.)
 
 ### Run E2E Integration Suite Only
 
@@ -381,14 +395,16 @@ clipshare/
 ├── deployments/systemd/        # user service unit, install.sh, systemd-test.sh
 ├── docs/                       # DECISIONS.md (engineering log), THREAT_MODEL.md
 ├── pkg/
-│   ├── clipboard/             # OS clipboard abstractions (X11 via xclip, text only)
+│   ├── clipboard/             # clipboard interface, formats, image validation
+│   │   └── x11/               # X11 backend: xclip for data, XFixes events (jezek/xgb) for changes
 │   ├── config/                 # defaults -> YAML -> flags configuration loader
 │   ├── crypto/                 # Argon2id + HKDF, AES-256-GCM, replay protection, beacon HMAC
 │   ├── discovery/              # authenticated UDP peer discovery registry and beaconing
-│   ├── protocol/               # length-prefixed frame format
+│   ├── protocol/               # v3 message header and framing (see docs/WIRE.md)
 │   ├── sdnotify/               # systemd readiness notifications (stdlib only)
+│   ├── wire/                   # joins clipboard items, the v3 header and the sealed body
 │   ├── secret/                 # loads the password from a protected file or stdin
-│   ├── sync/                   # De-duplication and state synchronization engine
+│   ├── sync/                   # engine (dedupe, conflict resolution), dispatcher, debounced-pull snapshots and puller
 │   └── transport/              # TCP client/server with connection limits
 ├── scripts/                    # lan-test.sh: two-machine smoke test
 ├── SECURITY.md

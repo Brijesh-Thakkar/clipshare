@@ -7,34 +7,41 @@ import (
 	"testing"
 
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
-	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
+	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 )
 
-type fakeEnc struct {
+// fakeSeal stands in for wire.SealItem: it counts calls and produces a message whose
+// body is recognisably "sealed" without needing a cipher.
+type fakeSeal struct {
 	mu    sync.Mutex
 	calls int
 	err   error
 }
 
-func (f *fakeEnc) Encrypt(p []byte, _ clipcrypto.SenderID, _ string) ([]byte, error) {
+func (f *fakeSeal) seal(item clipboard.Item, _ syncengine.Meta) (protocol.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
 	if f.err != nil {
-		return nil, f.err
+		return protocol.Message{}, f.err
 	}
-	return append([]byte("enc:"), p...), nil
+	body := append([]byte("enc:"), item.Data...)
+	return protocol.Message{
+		Header: protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: protocol.FormatText, Length: uint32(len(body))},
+		Body:   body,
+	}, nil
 }
 
 func TestSenderEncryptsOnceAndCountsSuccesses(t *testing.T) {
-	enc := &fakeEnc{}
+	enc := &fakeSeal{}
 	var mu sync.Mutex
 	got := map[string]string{}
 
-	send := newSender(enc, clipcrypto.SenderID{}, func(_ context.Context, addr string, it clipboard.Item) error {
+	send := newSender(enc.seal, func(_ context.Context, addr string, it protocol.Message) error {
 		mu.Lock()
 		defer mu.Unlock()
-		got[addr] = string(it.Data)
+		got[addr] = string(it.Body)
 		if addr == "10.0.0.9:9090" {
 			return errors.New("connection refused")
 		}
@@ -43,7 +50,7 @@ func TestSenderEncryptsOnceAndCountsSuccesses(t *testing.T) {
 
 	n := send(context.Background(),
 		[]string{"10.0.0.2:9090", "10.0.0.3:9090", "10.0.0.9:9090"},
-		clipboard.Item{Data: []byte("hi"), Format: clipboard.FormatText})
+		clipboard.Item{Data: []byte("hi"), Format: clipboard.FormatText}, syncengine.Meta{})
 
 	if n != 2 {
 		t.Fatalf("delivered = %d, want 2 (one peer failed)", n)
@@ -63,10 +70,10 @@ func TestSenderEncryptsOnceAndCountsSuccesses(t *testing.T) {
 
 func TestSenderReportsZeroWhenEncryptionFails(t *testing.T) {
 	called := false
-	send := newSender(&fakeEnc{err: errors.New("rng broke")}, clipcrypto.SenderID{},
-		func(context.Context, string, clipboard.Item) error { called = true; return nil })
+	send := newSender((&fakeSeal{err: errors.New("rng broke")}).seal,
+		func(context.Context, string, protocol.Message) error { called = true; return nil })
 
-	if n := send(context.Background(), []string{"10.0.0.2:9090"}, clipboard.Item{Data: []byte("x")}); n != 0 {
+	if n := send(context.Background(), []string{"10.0.0.2:9090"}, clipboard.Item{Data: []byte("x")}, syncengine.Meta{}); n != 0 {
 		t.Fatalf("delivered = %d", n)
 	}
 	if called {
@@ -75,12 +82,12 @@ func TestSenderReportsZeroWhenEncryptionFails(t *testing.T) {
 }
 
 func TestSenderWithNoPeersSendsNothing(t *testing.T) {
-	enc := &fakeEnc{}
-	send := newSender(enc, clipcrypto.SenderID{}, func(context.Context, string, clipboard.Item) error {
+	enc := &fakeSeal{}
+	send := newSender(enc.seal, func(context.Context, string, protocol.Message) error {
 		t.Fatal("delivery attempted without peers")
 		return nil
 	})
-	if n := send(context.Background(), nil, clipboard.Item{Data: []byte("x")}); n != 0 {
+	if n := send(context.Background(), nil, clipboard.Item{Data: []byte("x")}, syncengine.Meta{}); n != 0 {
 		t.Fatalf("delivered = %d", n)
 	}
 	if enc.calls != 0 {

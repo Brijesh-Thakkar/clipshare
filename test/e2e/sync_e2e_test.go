@@ -11,8 +11,10 @@ import (
 	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 	clipcrypto "github.com/Brijesh-Thakkar/clipshare/pkg/crypto"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/discovery"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 	syncengine "github.com/Brijesh-Thakkar/clipshare/pkg/sync"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/transport"
+	"github.com/Brijesh-Thakkar/clipshare/pkg/wire"
 )
 
 type mockClipboard struct {
@@ -51,6 +53,15 @@ func (m *mockClipboard) Read(
 		Data:   data,
 		Format: m.item.Format,
 	}, nil
+}
+
+func (m *mockClipboard) Formats(context.Context) ([]clipboard.Format, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.item.Data) == 0 {
+		return nil, clipboard.ErrEmpty
+	}
+	return []clipboard.Format{m.item.Format}, nil
 }
 
 func (m *mockClipboard) Write(
@@ -179,18 +190,13 @@ func (n *testNode) start(t *testing.T) {
 	go func() {
 		defer n.wg.Done()
 
-		_ = n.server.Serve(n.ctx, func(item clipboard.Item) {
-			decrypted, _, err := n.cipher.Decrypt(item.Data, string(item.Format))
+		_ = n.server.Serve(n.ctx, func(_ net.Addr, msg protocol.Message) {
+			item, _, _, err := wire.OpenItem(n.cipher, msg)
 			if err != nil {
 				return
 			}
 
-			remoteItem := clipboard.Item{
-				Data:   decrypted,
-				Format: item.Format,
-			}
-
-			_ = n.engine.OnRemoteItem(n.ctx, remoteItem)
+			_ = n.engine.OnRemoteItem(n.ctx, item)
 		})
 	}()
 
@@ -198,33 +204,16 @@ func (n *testNode) start(t *testing.T) {
 	go func() {
 		defer n.wg.Done()
 
-		_ = n.engine.StartWatcher(n.ctx, func(item clipboard.Item) {
-			encrypted, err := n.cipher.Encrypt(item.Data, clipcrypto.SenderID{}, string(item.Format))
+		_ = n.engine.StartWatcher(n.ctx, func(item clipboard.Item, meta syncengine.Meta) {
+			msg, err := wire.SealItem(n.cipher, clipcrypto.SenderID{}, item, wire.CopyMeta{CopiedAt: meta.CopiedAt, Seq: meta.Seq})
 			if err != nil {
 				return
 			}
 
-			peers := n.registry.Peers()
-
-			for _, peer := range peers {
-				sendItem := clipboard.Item{
-					Data:   encrypted,
-					Format: item.Format,
-				}
-
+			for _, peer := range n.registry.Peers() {
 				sendCtx, cancel := context.WithTimeout(n.ctx, 2*time.Second)
-
-				err := transport.Send(
-					sendCtx,
-					peer.Addr,
-					sendItem,
-				)
-
+				_ = transport.Send(sendCtx, peer.Addr, msg)
 				cancel()
-
-				if err != nil {
-					continue
-				}
 			}
 		})
 	}()

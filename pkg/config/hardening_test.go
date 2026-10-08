@@ -244,3 +244,68 @@ func TestMaxPayloadFitsInsideWireCeiling(t *testing.T) {
 		t.Fatal("default should preserve the effective limit of earlier versions")
 	}
 }
+
+func TestClipboardBackendSetting(t *testing.T) {
+	if DefaultConfig().ClipboardBackend != BackendAuto {
+		t.Fatalf("default = %q, want auto", DefaultConfig().ClipboardBackend)
+	}
+
+	for _, ok := range []string{"auto", "xclip", "AUTO", "  Xclip "} {
+		cfg, err := loadFile(t, "clipboard_backend: \""+ok+"\"\n")
+		if err != nil {
+			t.Fatalf("%q rejected: %v", ok, err)
+		}
+		if cfg.ClipboardBackend != strings.ToLower(strings.TrimSpace(ok)) {
+			t.Fatalf("%q normalised to %q", ok, cfg.ClipboardBackend)
+		}
+	}
+
+	for _, bad := range []string{"wayland", "events", "", "x11", "auto,xclip"} {
+		if _, err := loadFile(t, "clipboard_backend: \""+bad+"\"\n"); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+
+	// A flag overrides the file; an unset flag does not.
+	p := writeCfg(t, "clipboard_backend: xclip\n", 0o600)
+	auto := "auto"
+	cfg, err := Load(CLIFlags{ConfigPath: &p, ClipboardBackend: &auto, Provided: map[string]bool{"clipboard-backend": true}})
+	if err != nil || cfg.ClipboardBackend != "auto" {
+		t.Fatalf("flag did not override the file: %+v %v", cfg, err)
+	}
+	cfg, err = Load(CLIFlags{ConfigPath: &p, ClipboardBackend: &auto, Provided: map[string]bool{}})
+	if err != nil || cfg.ClipboardBackend != "xclip" {
+		t.Fatalf("an unset flag clobbered the file: %+v %v", cfg, err)
+	}
+}
+
+func TestDebouncedPullSettings(t *testing.T) {
+	d := DefaultConfig()
+	if d.PullThreshold != 256*1024 || d.PullSettle != 2*time.Second {
+		t.Fatalf("defaults = %d, %s", d.PullThreshold, d.PullSettle)
+	}
+
+	cfg, err := loadFile(t, "pull_threshold: 0\npull_settle: 500ms\n")
+	if err != nil || cfg.PullThreshold != 0 || cfg.PullSettle != 500*time.Millisecond {
+		t.Fatalf("valid settings: %+v %v", cfg, err)
+	}
+
+	for name, y := range map[string]string{
+		"negative threshold":       "pull_threshold: -1\n",
+		"threshold over the max":   "pull_threshold: 99999999999\n",
+		"settle below the floor":   "pull_settle: 10ms\n",
+		"settle above the ceiling": "pull_settle: 2h\n",
+		"settle zero":              "pull_settle: 0s\n",
+	} {
+		if _, err := loadFile(t, y); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+
+	p := writeCfg(t, "pull_threshold: 1000\npull_settle: 3s\n", 0o600)
+	th, st := int64(5000), 4*time.Second
+	cfg, err = Load(CLIFlags{ConfigPath: &p, PullThreshold: &th, PullSettle: &st, Provided: map[string]bool{"pull-threshold": true}})
+	if err != nil || cfg.PullThreshold != 5000 || cfg.PullSettle != 3*time.Second {
+		t.Fatalf("flag precedence: %+v %v (the unset -pull-settle must not clobber the file)", cfg, err)
+	}
+}

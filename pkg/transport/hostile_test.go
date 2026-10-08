@@ -2,7 +2,6 @@ package transport
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"net"
 	"runtime"
@@ -12,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Brijesh-Thakkar/clipshare/pkg/clipboard"
 	"github.com/Brijesh-Thakkar/clipshare/pkg/protocol"
 )
 
@@ -51,7 +49,7 @@ func startServerProbe(t *testing.T, l Limits) (addr string, delivered, rejected,
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- s.Serve(ctx, func(clipboard.Item) { delivered.Add(1) })
+		done <- s.Serve(ctx, func(net.Addr, protocol.Message) { delivered.Add(1) })
 	}()
 
 	stop = func() {
@@ -73,8 +71,21 @@ func legitSend(t *testing.T, addr string) error {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return Send(ctx, addr, clipboard.Item{Data: []byte("ok"), Format: clipboard.FormatText})
+	return Send(ctx, addr, testMessage("ok"))
 }
+
+// testMessage is a structurally valid clip message. The transport never looks at the
+// body (it is opaque sealed bytes), so these tests do not need a cipher.
+func testMessage(body string) protocol.Message {
+	return protocol.Message{
+		Header: protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: protocol.FormatText, Length: uint32(len(body))},
+		Body:   []byte(body),
+	}
+}
+
+// rawHeader returns the 16 header bytes for h WITHOUT validating them, so tests can
+// send headers the parser must refuse.
+func rawHeader(h protocol.Header) []byte { return h.Bytes() }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
@@ -150,10 +161,7 @@ func TestSlowDripSenderIsCutOffByDeadline(t *testing.T) {
 	defer c.Close()
 
 	// Valid header claiming 1 KiB, then one byte every 100 ms.
-	var hdr [5]byte
-	binary.BigEndian.PutUint32(hdr[:4], 1025)
-	hdr[4] = protocol.TypeFormatText
-	_, _ = c.Write(hdr[:])
+	_, _ = c.Write(rawHeader(protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: protocol.FormatText, Length: 1025}))
 
 	start := time.Now()
 	closed := false
@@ -188,10 +196,8 @@ func TestOversizedDeclaredLengthIsRejectedWithoutDelivery(t *testing.T) {
 	}
 	defer c.Close()
 
-	var hdr [5]byte
-	binary.BigEndian.PutUint32(hdr[:4], 0xFFFFFFFF) // ~4 GiB
-	hdr[4] = protocol.TypeFormatText
-	_, _ = c.Write(hdr[:])
+	// A well-formed header declaring a ~4 GiB body.
+	_, _ = c.Write(rawHeader(protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: protocol.FormatText, Length: 0xFFFFFFFF}))
 
 	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := c.Read(make([]byte, 1)); err == nil {
@@ -209,14 +215,18 @@ func TestGarbageAndTruncatedInputNeverPanicOrDeliver(t *testing.T) {
 	addr, delivered, rejected, frameErrs, stop := startServerProbe(t, fastLimits())
 	defer stop()
 
+	legacy := []byte{0, 0, 0, 5, 1, 'h', 'e', 'l', 'l', 'o', 0, 0, 0, 0, 0, 0} // a pre-v3 frame
 	inputs := [][]byte{
-		{},                                // connect and close
-		{0x00},                            // 1 byte of length
-		{0, 0, 0, 0},                      // zero length
-		{0, 0, 0, 5, 0x7f, 1, 2, 3, 4},    // unknown format
-		{0, 0, 0, 9, 0x01, 'a'},           // truncated body
-		[]byte("GET / HTTP/1.1\r\n\r\n"),  // wrong protocol entirely
-		{0xff, 0xff, 0xff, 0xff, 1, 1, 1}, // huge length
+		{},               // connect and close
+		{0x00},           // 1 byte of a header
+		make([]byte, 16), // 16 zero bytes: bad magic
+		rawHeader(protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: 0x77, Length: 4}),                             // unknown format
+		append(rawHeader(protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: protocol.FormatText, Length: 9}), 'a'), // truncated body
+		[]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n"), // wrong protocol entirely
+		rawHeader(protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: protocol.FormatText, Length: 0xFFFFFFFF}), // huge length
+		legacy, // old peer
+		rawHeader(protocol.Header{Version: 9, Type: protocol.TypeClip, Format: protocol.FormatText, Length: 1}),                                                // newer version
+		rawHeader(protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: protocol.FormatText, Flags: protocol.FlagCompressed, Length: 1}), // unsupported flag
 	}
 	for i, in := range inputs {
 		c, err := net.Dial("tcp", addr)
@@ -370,11 +380,27 @@ func TestOnFrameErrorFiresForEveryInvalidFrame(t *testing.T) {
 
 	count := func() int { mu.Lock(); defer mu.Unlock(); return len(errs) }
 
-	var huge [5]byte
-	binary.BigEndian.PutUint32(huge[:4], 0xFFFFFFFF)
-	huge[4] = protocol.TypeFormatText
+	// Each input has its own, specific refusal reason.
+	want := []error{
+		protocol.ErrTruncated,          // nothing sent
+		protocol.ErrBadMagic,           // 16 zero bytes
+		protocol.ErrUnknownFormat,      // format id 0x77
+		protocol.ErrPayloadTooLarge,    // ~4 GiB declared
+		protocol.ErrLegacyFrame,        // an old peer
+		protocol.ErrUnsupportedVersion, // a newer peer
+		protocol.ErrUnsupportedFlags,   // compressed flag
+	}
+	inputs := [][]byte{
+		{},
+		make([]byte, 16),
+		rawHeader(protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: 0x77, Length: 4}),
+		rawHeader(protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: protocol.FormatText, Length: 0xFFFFFFFF}),
+		{0, 0, 0, 5, 1, 'h', 'e', 'l', 'l', 'o', 0, 0, 0, 0, 0, 0},
+		rawHeader(protocol.Header{Version: 9, Type: protocol.TypeClip, Format: protocol.FormatText, Length: 1}),
+		rawHeader(protocol.Header{Version: protocol.Version, Type: protocol.TypeClip, Format: protocol.FormatText, Flags: protocol.FlagCompressed, Length: 1}),
+	}
 
-	for i, in := range [][]byte{{}, {0, 0, 0, 0}, {0, 0, 0, 5, 0x7f, 1, 2, 3, 4}, huge[:]} {
+	for i, in := range inputs {
 		c, err := net.Dial("tcp", addr)
 		if err != nil {
 			t.Fatal(err)
@@ -386,11 +412,10 @@ func TestOnFrameErrorFiresForEveryInvalidFrame(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if !errors.Is(errs[3], protocol.ErrPayloadTooLarge) {
-		t.Fatalf("oversized frame reported as %v, want ErrPayloadTooLarge", errs[3])
-	}
-	if !errors.Is(errs[2], protocol.ErrUnknownFormat) {
-		t.Fatalf("unknown format reported as %v", errs[2])
+	for i, w := range want {
+		if !errors.Is(errs[i], w) {
+			t.Fatalf("input #%d reported as %v, want %v", i, errs[i], w)
+		}
 	}
 	if delivered.Load() != 0 {
 		t.Fatal("an invalid frame was delivered")
@@ -401,7 +426,7 @@ func TestOnFrameErrorFiresForEveryInvalidFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "valid frame delivered", func() bool { return delivered.Load() == 1 })
-	if len(errs) != 4 {
+	if len(errs) != len(want) {
 		t.Fatalf("a valid frame raised an error callback: %d calls", len(errs))
 	}
 }

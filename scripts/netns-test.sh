@@ -19,7 +19,8 @@
 # WHAT THIS PROVES: real IP addressing, UDP broadcast crossing real (virtual)
 # interfaces and a bridge, the beacon source-IP discovery fix (on loopback every
 # address is the same host, which hid the original ":9090 dials itself" bug),
-# TCP transfer between distinct addresses in both directions, and a 1 MiB item.
+# TCP transfer between distinct addresses in both directions, a 1 MiB item, and (scenarios 3-4, real
+# xclip on a private Xvfb per namespace) PNG images both ways, announced-and-fetched and inline.
 # WHAT IT DOES NOT PROVE: Wi-Fi client isolation, real router/AP broadcast
 # handling, consumer firewalls, NAT, MTU/packet loss, or cross-OS interop.
 # It is NOT a substitute for scripts/lan-test.sh on two real machines (GATE A).
@@ -147,6 +148,7 @@ make_fake_xclip() {
   cat > "$TMP/fakebin/xclip" <<'EOF'
 #!/bin/sh
 case "$*" in
+  *TARGETS*) [ -s "$FAKE_CLIP_FILE" ] || exit 1; echo UTF8_STRING ;;
   *" -o"*) [ -s "$FAKE_CLIP_FILE" ] || exit 1; cat "$FAKE_CLIP_FILE" ;;
   *" -i"*) cat > "$FAKE_CLIP_FILE.tmp" && mv "$FAKE_CLIP_FILE.tmp" "$FAKE_CLIP_FILE" ;;
 esac
@@ -161,7 +163,7 @@ start_daemon() {
   if [ "$style" = new ]; then
     ip netns exec "$ns" env "PATH=$TMP/fakebin:$PATH" "DISPLAY=:fake" "FAKE_CLIP_FILE=$TMP/clip-$name" \
       "$bin" -listen ":${TCP_PORT}" -bcast "$bcast" -bcast-listen ":${UDP_PORT}" \
-      -password-file "$TMP/secret" -interval 200ms -log-level debug \
+      -password-file "$TMP/secret" -interval 200ms -clipboard-backend xclip -log-level debug \
       > "$TMP/$name.log" 2>&1 &
   else
     # Pre-fix daemon: original flag set, password on the command line.
@@ -290,6 +292,119 @@ scenario_negative_control() {
   stop_daemons
 }
 
+
+# ---------------------------------------------- images and debounced pull --
+#
+# The scenarios above use a file-backed fake xclip, which can only carry text. This one gives each
+# namespace its own private Xvfb and uses the REAL xclip and the daemon's real X11 backend, so images
+# cross between two distinct network stacks, once announced-and-fetched (debounced pull) and once inline.
+# It is skipped, loudly, when Xvfb or xclip is missing. Two 16x16 PNGs (136 bytes each) are embedded so
+# no image tooling is needed.
+PNG1_B64='iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAT0lEQVR4nGLRiGLgZxAgHrEw8AswMHxgYFAgkoRoUGBguMDAIABGBNhwG4gl4TZAjJkAY8BNRRdH8wNhNt39QBjhiQfs4qPxQAwJCAAA//8vO1sVB+QK5AAAAABJRU5ErkJggg=='
+PNG2_B64='iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAT0lEQVR4nGIJ2MLAzyBAPGJh4BdgYPjAwKBAJAnRoMDAcIGBQQCMCLDhNhBLwm2AGDMBxoCbii6O5gfCbLr7gTDCEw/YxUfjgRgSEAAA//+8jluXwS+5HgAAAABJRU5ErkJggg=='
+
+# start_xvfb <ns> <name>: private X server inside the namespace; sets DISP_<name>.
+start_xvfb() {
+  local ns="$1" name="$2" f i
+  f="$TMP/display-$name"
+  : > "$f"
+  ip netns exec "$ns" sh -c 'exec Xvfb -displayfd 3 -nolisten tcp -screen 0 64x64x8 3>"$1"' sh "$f" >/dev/null 2>&1 &
+  PIDS+=("$!")
+  for i in $(seq 1 50); do
+    [ -s "$f" ] && break
+    sleep 0.2
+  done
+  [ -s "$f" ] || { echo "Xvfb did not start in $ns" >&2; return 1; }
+  printf -v "DISP_$name" ':%s' "$(head -1 "$f")"
+}
+
+# start_daemon_x11 <ns> <name> <bcast-dest> <display> <extra flags...>
+start_daemon_x11() {
+  local ns="$1" name="$2" bcast="$3" disp="$4"; shift 4
+  ip netns exec "$ns" env -u XAUTHORITY -u WAYLAND_DISPLAY "DISPLAY=$disp" \
+    "$BIN" -listen ":${TCP_PORT}" -bcast "$bcast" -bcast-listen ":${UDP_PORT}" \
+    -password-file "$TMP/secret" -log-level debug "$@" \
+    > "$TMP/$name.log" 2>&1 &
+  PIDS+=("$!")
+}
+
+# xcopy <ns> <display> <mime> <file>
+xcopy() { ip netns exec "$1" env "DISPLAY=$2" xclip -selection clipboard -t "$3" -i < "$4" >/dev/null 2>&1; }
+# xsum <ns> <display> <mime>: sha256 of what the clipboard offers for that type
+xsum() { ip netns exec "$1" env "DISPLAY=$2" xclip -selection clipboard -t "$3" -o 2>/dev/null | sha256sum | cut -d' ' -f1; }
+
+# wait_sum <ns> <display> <mime> <want-sha> : up to 30 s
+wait_sum() {
+  local i
+  for i in $(seq 1 30); do
+    [ "$(xsum "$1" "$2" "$3")" = "$4" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# xtransfer <from-ns> <from-disp> <to-ns> <to-disp> : copy fresh short texts until one crosses (discovery)
+xtransfer() {
+  local i tok
+  for i in $(seq 1 "$DISCOVERY_TRIES"); do
+    tok="warm-$i"
+    printf '%s' "$tok" > "$TMP/warm"
+    xcopy "$1" "$2" UTF8_STRING "$TMP/warm"
+    sleep 1
+    case "$(ip netns exec "$3" env "DISPLAY=$4" xclip -selection clipboard -t UTF8_STRING -o 2>/dev/null)" in warm-*) return 0 ;; esac
+  done
+  return 1
+}
+
+scenario_images() {
+  local title="$1" threshold="$2" expect_fetch="$3"
+  log
+  log "== ${title} =="
+
+  if ! command -v Xvfb >/dev/null || ! command -v xclip >/dev/null; then
+    log "  SKIPPED: Xvfb and xclip are required for the image scenarios (not installed)"
+    return
+  fi
+
+  : > "$TMP/A.log"; : > "$TMP/B.log"
+  start_xvfb "$NS_A" A || { fail "no X server in A"; return; }
+  start_xvfb "$NS_B" B || { fail "no X server in B"; return; }
+  start_daemon_x11 "$NS_A" A "255.255.255.255:${UDP_PORT}" "$DISP_A" -pull-threshold "$threshold" -pull-settle 500ms
+  start_daemon_x11 "$NS_B" B "255.255.255.255:${UDP_PORT}" "$DISP_B" -pull-threshold "$threshold" -pull-settle 500ms
+  wait_listening A; wait_listening B
+
+  if xtransfer "$NS_A" "$DISP_A" "$NS_B" "$DISP_B"; then pass "text A -> B (discovery worked)"; else fail "text never crossed A -> B"; stop_daemons; return; fi
+  if xtransfer "$NS_B" "$DISP_B" "$NS_A" "$DISP_A"; then pass "text B -> A"; else fail "text never crossed B -> A"; stop_daemons; return; fi
+
+  local png1 png2 sum1 sum2
+  png1="$TMP/png1.png"; png2="$TMP/png2.png"
+  printf '%s' "$PNG1_B64" | base64 -d > "$png1"
+  printf '%s' "$PNG2_B64" | base64 -d > "$png2"
+  sum1="$(sha256sum "$png1" | cut -d' ' -f1)"; sum2="$(sha256sum "$png2" | cut -d' ' -f1)"
+
+  xcopy "$NS_A" "$DISP_A" image/png "$png1"
+  if wait_sum "$NS_B" "$DISP_B" image/png "$sum1"; then pass "PNG A -> B arrived byte-identical"; else fail "PNG A -> B did not arrive intact"; fi
+  xcopy "$NS_B" "$DISP_B" image/png "$png2"
+  if wait_sum "$NS_A" "$DISP_A" image/png "$sum2"; then pass "PNG B -> A arrived byte-identical"; else fail "PNG B -> A did not arrive intact"; fi
+
+  # 1 MiB of text: through announce/fetch when the threshold is low, inline otherwise.
+  local big sumbig
+  big="$TMP/big.txt"
+  head -c 786432 /dev/urandom | base64 -w0 > "$big"
+  sumbig="$(sha256sum "$big" | cut -d' ' -f1)"
+  xcopy "$NS_A" "$DISP_A" UTF8_STRING "$big"
+  if wait_sum "$NS_B" "$DISP_B" UTF8_STRING "$sumbig"; then pass "1 MiB text arrived intact"; else fail "1 MiB text did not arrive intact"; fi
+
+  if [ "$expect_fetch" = yes ]; then
+    if grep -q "served a fetch" "$TMP/A.log" && grep -q "served a fetch" "$TMP/B.log"; then pass "both nodes served fetches: the pull path was exercised in both directions"; else fail "no fetch was served: the pull path was not exercised"; fi
+  else
+    if grep -q "served a fetch" "$TMP/A.log" "$TMP/B.log"; then fail "a fetch was served although debounced pull is disabled"; else pass "no fetches (everything went inline)"; fi
+  fi
+  if grep -q 'level=WARN' "$TMP/A.log" "$TMP/B.log"; then fail "unexpected WARN lines:"; grep -h 'level=WARN' "$TMP/A.log" "$TMP/B.log" | head -5; else pass "no WARN/ERROR lines on either node"; fi
+
+  stop_daemons
+}
+
 # --------------------------------------------------------------------- main --
 
 main() {
@@ -327,6 +442,9 @@ main() {
   scenario_new "scenario 1: default limited broadcast" "255.255.255.255:${UDP_PORT}"
   # 2. The documented fallback: subnet-directed broadcast.
   scenario_new "scenario 2: subnet-directed broadcast" "${SUBNET_BCAST}:${UDP_PORT}"
+  # 3 and 4. Images and large text between two X servers: announced and fetched, then inline.
+  scenario_images "scenario 3: images and large text, debounced pull (threshold 50 bytes)" 50 yes
+  scenario_images "scenario 4: images and large text, inline (debounced pull disabled)" 0 no
   [ "$with_control" -eq 1 ] && scenario_negative_control
 
   log

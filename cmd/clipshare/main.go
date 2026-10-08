@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -65,6 +66,11 @@ func main() {
 	if err != nil {
 		fatalf("failed to derive encryption key: %v", err)
 	}
+
+	// The derivation just used a 64 MiB table that is garbage now, but the Go runtime would keep those pages resident for the life of the
+	// process (an idle daemon measured 73 MiB instead of 9). Hand them back once. The startup peak is unchanged: the table must exist
+	// while the key is derived. See docs/MEASUREMENTS.md section 7.
+	debug.FreeOSMemory()
 
 	// Create a context that is cancelled when the process receives
 	// SIGINT (Ctrl+C) or SIGTERM.

@@ -167,6 +167,17 @@ at the price of a new dependency (or a 3-4x worse algorithm), a new attack surfa
 
 ## 7. Idle memory and the Argon2id derivation (2026-10-08)
 
+**Outcome: fixed.** The daemon calls `debug.FreeOSMemory()` once right after the key derivation (`cmd/clipshare/main.go`); a test pins it (`TestIdleResidentMemoryIsFarBelowTheArgon2idTable`: resident memory once listening must be under 32 MiB; it was 73 and is now 8). The 50 MB design target is about *steady-state idle* memory, which is now far inside it. **`systemctl` will still show a `MemoryPeak` of about 70 MB** (measured 68-69 MiB, below): that is the high-water mark from the few milliseconds at startup when the 64 MiB Argon2id table exists, and it cannot be lower without weakening the derivation. Read `MemoryCurrent` (or `systemctl status`'s "Memory:") for what the idle daemon uses.
+
+The cgroup figure `systemctl` reports, as a transient user service on a private Xvfb (old = the shipped build before the fix, new = with the fix; one run each, flat between 5 s and 30 s):
+
+| build | `MemoryCurrent` | `MemoryPeak` |
+|---|---|---|
+| before the fix | 67 MiB | 69 MiB |
+| after the fix | 3 MiB | 68 MiB |
+
+The first-install reading that prompted this (68 MB current, 69.9 MB peak) matches the "before" row. The sections below are the investigation, with the daemon as it was then.
+
 **Why:** on the first real systemd install `systemctl` reported 68 MB (peak 69.9 MB) for an idle daemon; the design target was under 50 MB. The suspicion: the one-time Argon2id allocation (64 MiB, `pkg/crypto`) stays with the Go runtime after startup.
 
 **Method:** `benchmarks/idle-rss.sh BINARY PORT 2 8 20 45 75` runs a binary as a plain child process against a private Xvfb (real `xclip`, empty clipboard, no peers) and reads `/proc/PID/status`. Three builds of the same commit: **A** as shipped; **B** with the Argon2id parameters cut to t=1, m=64 KiB so the derivation allocates nothing (a *measurement* build, never to be shipped); **C** as A plus `debug.FreeOSMemory()` immediately after `NewCipher` in `main.go`. Same machine as the other sections (i5-13420H, Go 1.26). One run each; the figures were flat to the MiB across all five samples, so more runs would not have changed the picture.

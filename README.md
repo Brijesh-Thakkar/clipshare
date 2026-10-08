@@ -250,6 +250,10 @@ instead of "started". Outside systemd the daemon behaves exactly as before.
   unreadable password file (systemd status 243). It stays `failed`; read the reason with
   `journalctl --user -u clipshare -e`.
 
+### Memory
+
+An idle daemon uses roughly 10 MiB (`systemctl --user status clipshare` shows it as "Memory:"; `MemoryCurrent`). While it derives the key at startup it briefly needs a 64 MiB Argon2id table, and then returns it to the system, so **`systemctl show -p MemoryPeak clipshare` will still read about 70 MB**: that is the startup high-water mark, not what the service keeps. Lowering it would mean weakening the key derivation, which ClipShare does not do. Memory grows while a large image is being transferred (see `docs/MEASUREMENTS.md`).
+
 ### Hardening, and what is actually enforced
 
 The unit sets `NoNewPrivileges`, `MemoryDenyWriteExecute`, `RestrictAddressFamilies`,

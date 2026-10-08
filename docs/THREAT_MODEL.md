@@ -117,7 +117,7 @@ version is reported to the operator from an authenticated beacon, so the report 
 - The password was chosen with high entropy and distributed out of band.
 - System clocks are within ~60 s of each other.
 - `crypto/rand` is healthy (nonce uniqueness depends on it).
-- All peers run the same protocol version (v2); v1 peers cannot interoperate.
+- All peers run the same wire protocol version (3); peers of earlier versions cannot interoperate.
 
 ## 7. Future work that would change this model
 

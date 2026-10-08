@@ -66,7 +66,7 @@ Other checks (run the ones your change can affect):
 
 1. Open an issue first for anything bigger than a small fix, so the direction can be agreed before you spend the time.
 2. Branch from an up-to-date `main` (`git checkout main && git pull --ff-only`), one topic per branch and per pull request. Do not push to `main`; the maintainer merges pull requests.
-3. CI must be green: formatting, `go vet`, build, `go test -race ./...` (with the X11, GTK and bubblewrap prerequisites required), linux/amd64 and linux/arm64 cross-compilation, and the network-namespace test.
+3. CI must be green: formatting, `go vet`, build, `go test -race ./...` (with the X11 and GTK prerequisites required; the bubblewrap-based test runs only where bubblewrap is installed, which CI does not do), linux/amd64 and linux/arm64 cross-compilation, and the network-namespace test.
 4. Describe what changed and why, what you ran, and what you could **not** verify (a different desktop, real hardware). Review comments are about the change, never the person.
 5. Protocol changes (anything in `docs/WIRE.md`) need an explicit compatibility argument: v2.x speaks wire protocol version 3, and an incompatible change needs a new version and a major release.
 

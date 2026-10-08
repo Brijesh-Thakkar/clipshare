@@ -54,7 +54,7 @@ Data path: XFixes change event (or an `xclip` poll as fallback) → `sync.Engine
 | `scripts/` | `lan-test.sh` — two-real-machine smoke test (GATE A), **never run**. `netns-test.sh` — two daemons in network namespaces with a virtual switch + a negative control that builds the pre-fix commit (`d19e27f^`) and must fail on it; needs root; validated only inside a privileged container. |
 | `internal/xtest` | Test-only X11 clients written against the protocol (an ICCCM selection owner that can force or stall INCR, and a requestor that handles it). Used by `pkg/clipboard/x11` and `test/e2e`. |
 | `test/e2e` | GTK 3 tests (`testdata/gtkclip.py`), INCR/stall/unsupported-format/clock-drift daemon tests, opt-in measurements (`CLIPSHARE_MEASURE=1`); multi-node loopback tests; a **real-daemon process test** (hostile TCP/UDP input, replay, secrets-in-logs, exit codes, journald prefixes, early-copy delivery, sd_notify via a fake socket); install-script tests. |
-| CI (`.github/workflows/go.yml`) | gofmt check, vet, build, `-race` tests under `xvfb-run`, linux/amd64 + darwin/arm64 build check (darwin builds but cannot work: X11-only), and a **non-blocking** netns job (unverified on GitHub runners; remove `continue-on-error` after one green run). |
+| CI (`.github/workflows/go.yml`) | gofmt check, vet, build, `-race` tests with Xvfb/xclip/GTK required (`CLIPSHARE_REQUIRE_*`), linux/amd64 + linux/arm64 cross-compile, and a **blocking** network-namespace job (installs xclip/xvfb, `NETNS_REQUIRE_X11=1`, with the negative control). The bubblewrap-based no-network test is skipped in CI (bubblewrap is not installed there). |
 
 **Wire summary today (v3, BREAKING vs earlier builds):** `[16-byte header][sealed body]` over one TCP connection per message (`docs/WIRE.md`); beacons are signed JSON over UDP broadcast. Coverage snapshot (not a target): cmd 46.0%, clipboard 47.5%,
 config 96.0%, crypto 87.2%, discovery 90.0%, protocol 84.4%, sdnotify 91.7%, secret 84.8%, sync 93.7%,
@@ -130,7 +130,7 @@ Details and reasoning live in `docs/DECISIONS.md`; this is the index.
 **Packaging / process**
 15. `golang.org/x/crypto` is pinned to v0.45.0 because newer releases raise the module's Go minimum to 1.26.
 16. A binary release must ship dependency licence notices (M5).
-17. CI: darwin cross-compile is meaningless (X11-only backend); no coverage upload or arm64 matrix yet (M5).
+17. ~~CI: darwin cross-compile is meaningless~~ fixed (linux/amd64 + linux/arm64 now); no coverage upload yet (M5).
 18. `STATUS=` in `systemctl status` is not refreshed; there is no watchdog (`WATCHDOG=1`).
 19. Release/handoff hygiene: `pkg/ipc` and `pkg/storage` are empty untracked dirs.
 
